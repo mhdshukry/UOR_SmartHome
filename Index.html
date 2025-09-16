@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Smart Home Dashboard</title>
+
+    <!-- Fonts & Chart.js -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+
+    <!-- App styles -->
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+    <div class="container">
+        <header>
+            <div class="brand">UOR Home</div>
+            <nav class="rooms" aria-label="Rooms">
+                <button class="active">Kitchen</button>
+            </nav>
+            <div class="search">
+                <input id="search" placeholder="Search devices" />
+                <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none"
+                    stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="11" cy="11" r="8" />
+                    <path d="m21 21-4.3-4.3" />
+                </svg>
+            </div>
+        </header>
+
+        <!-- Top metrics -->
+        <section class="grid cols-2" aria-label="Usage metrics">
+            <div class="card metric pad" id="energyCard">
+                <div class="meta"><span>Energy Usage</span><span>Target 700 kWh</span></div>
+                <div class="row"><span>Today</span><span id="energyToday">30.7 kWh</span></div>
+                <div class="row"><span>This month</span><span id="energyMonth">235.37 kWh</span></div>
+            </div>
+            <div class="card metric pad" id="waterCard">
+                <div class="meta"><span>Water Usage</span><span>Target 7000 GAL</span></div>
+                <div class="row"><span>Today</span><span id="waterToday">300 GAL</span></div>
+                <div class="row"><span>This month</span><span id="waterMonth">4000 GAL</span></div>
+            </div>
+        </section>
+
+        <!-- Quick actions -->
+        <section class="card pad" style="margin-top:14px">
+            <div class="quick-actions" id="quickActions"></div>
+        </section>
+
+        <!-- Third row: controls | consumption | timers -->
+        <section class="device-area" style="margin-top:14px">
+            <!-- Column 1: device control + timer SETUP (no countdown here) -->
+            <div class="card pad" id="deviceDetail">
+                <div class="empty">Select A/C or Light to control</div>
+            </div>
+            <!-- Column 2: device consumption -->
+            <div class="card pad" id="deviceConsumption">
+                <div class="empty">Device consumption will appear here</div>
+            </div>
+            <!-- Column 3: timers list (only place where timers run/visible) -->
+            <div class="card pad" id="deviceTimers">
+                <div class="title">Active Timers</div>
+                <div class="timers-scroll" id="timersScroll">
+                    <div class="empty">No active timers</div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Bottom: comparison chart -->
+        <section class="card pad consumption" style="margin-top:14px">
+            <div class="head">
+                <div>
+                    <div style="font-weight:800">Consumption</div>
+                    <div style="font-size:12px;color:#7b88b6">Compare last month vs this month (kWh)</div>
+                </div>
+                <div class="tabs" role="tablist">
+                    <button class="active" data-metric="electric" role="tab">Electric</button>
+                    <button data-metric="water" role="tab">Water</button>
+                    <button data-metric="all" role="tab">All</button>
+                </div>
+            </div>
+            <canvas id="consumptionChart" height="80"></canvas>
+        </section>
+    </div>
+
+    <!-- Add New Item Modal -->
+    <div class="modal" id="modalAdd">
+        <div class="box">
+            <div class="title">Add New Item</div>
+            <div class="form">
+                <div class="row-g">
+                    <div>
+                        <label>Name</label>
+                        <input class="input" id="addName" placeholder="e.g., Fan" />
+                    </div>
+                    <div>
+                        <label>Type</label>
+                        <select class="select" id="addType">
+                            <option value="light">Light</option>
+                            <option value="ac">A/C</option>
+                            <option value="other">Other</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="row-g">
+                    <div>
+                        <label>Power (Watts)</label>
+                        <input class="input" id="addPower" type="number" min="0" placeholder="e.g., 60" />
+                    </div>
+                    <div>
+                        <label>Icon</label>
+                        <select class="select" id="addIcon">
+                            <option value="sun">Light</option>
+                            <option value="wind">A/C</option>
+                            <option value="music">Music</option>
+                            <option value="wifi">Plug</option>
+                            <option value="droplets">Pump</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="actions">
+                    <button class="btn ghost" id="addCancel">Cancel</button>
+                    <button class="btn" id="addSave">Save</button>
+                </div>
+                <div class="muted">Tip: timers will show on the right; this form just adds the device with its wattage
+                    so we can track kWh.</div>
+            </div>
+        </div>
+    </div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <!-- App script -->
+    <script src="app.js" defer></script>
+</body>
+
+</html>
