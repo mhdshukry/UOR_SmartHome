@@ -92,6 +92,9 @@ let lastState = {
 };
 let env = { temp_c: null, ldr_raw: null, motion: false };
 
+// Track pending commands sent from the web UI awaiting confirmation from ESP32
+const pendingCommands = new Map(); // ch -> { wanted: bool, ts: epoch_ms, timeoutId }
+
 // render scheduler to avoid double-renders when both listeners fire closely
 let renderScheduled = false;
 function scheduleRender() {
@@ -487,7 +490,24 @@ window.toggleDevice = function (ch) {
       console.log(`✅ Command sent to ESP32 for device ${ch}: ${newState}`);
       toast(`${dev?.name ?? "CH" + ch}: ${newState ? "ON" : "OFF"}`);
       if (!lastState.relays) lastState.relays = [false, false, false, false];
-      lastState.relays[ch] = newState; // optimistic; will be corrected by live state
+      // optimistic UI update
+      lastState.relays[ch] = newState;
+      // mark pending and start ack timeout
+      if (pendingCommands.has(ch)) {
+        clearTimeout(pendingCommands.get(ch).timeoutId);
+      }
+      const timeoutId = setTimeout(() => {
+        const p = pendingCommands.get(ch);
+        if (p && p.wanted === newState) {
+          pendingCommands.delete(ch);
+          toast(`${dev?.name ?? "CH" + ch}: No confirmation from device`);
+          // attempt a forced refresh to re-sync state
+          forceRefreshESP32();
+          renderQuick();
+          if (selectedDevice) renderDeviceDetails();
+        }
+      }, 5000);
+      pendingCommands.set(ch, { wanted: newState, ts: Date.now(), timeoutId });
       renderQuick();
       if (selectedDevice) renderDeviceDetails();
     })
@@ -818,6 +838,20 @@ onValue(
         lastState.auto_light = v.auto_light;
 
       scheduleRender();
+      // Check for pending command acknowledgements: if relay state matches a pending command, clear it
+      if (Array.isArray(v.relays)) {
+        v.relays.forEach((r, idx) => {
+          if (pendingCommands.has(idx)) {
+            const p = pendingCommands.get(idx);
+            if (p && p.wanted === !!r) {
+              clearTimeout(p.timeoutId);
+              pendingCommands.delete(idx);
+              console.log(`✅ Ack received for CH${idx}: ${p.wanted}`);
+              toast(`Confirmed: ${DEV[idx]?.name ?? "CH" + idx} ${p.wanted ? "ON" : "OFF"}`);
+            }
+          }
+        });
+      }
     } else {
       console.warn("⚠️ Invalid or null data from /master/state");
       updateConnectionIndicator(false, Number.POSITIVE_INFINITY);

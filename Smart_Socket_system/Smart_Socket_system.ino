@@ -146,7 +146,16 @@ void saveEnergyPeriodically(){ /* unchanged to save space */ }
 bool desiredForChannel(uint8_t ch){
   if (timerOn[ch]) return true;
   if (autoOn[ch])  return true;
-  if (webOverrideActive[ch]) return webOverrideValue[ch];
+  // Web override behavior:
+  // - If web actively requests ON, honor it (force ON).
+  // - If web actively requests OFF, allow the physical manual switch to turn
+  //   the relay ON (manual can override web-off). This matches expected
+  //   behaviour where a manual toggle should be able to enable the load.
+  if (webOverrideActive[ch]){
+    if (webOverrideValue[ch]) return true; // web requested ON -> force ON
+    // web requested OFF -> return manual level (manual can turn it on)
+    return manualLevel[ch];
+  }
   return manualLevel[ch];
 }
 
