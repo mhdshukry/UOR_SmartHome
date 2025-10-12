@@ -10,8 +10,6 @@
 #include <Firebase_ESP_Client.h>
 #include <Preferences.h>
 #include <math.h>
-#include <time.h>
-#include <sys/time.h>
 #include <addons/TokenHelper.h>   // tokenStatusCallback()
 
 /* ========== CONFIG ========== */
@@ -107,17 +105,7 @@ uint32_t matchSinceMs[4] = {0,0,0,0};
 /* ========== TIME / PERSISTENCE ========== */
 Preferences prefs;
 String storedDay = "", storedYM = "";
-bool   timeReady = false;
-
-// Scheduling time variables
-int schedStartHour[4] = {0,0,0,0};
-int schedStartMin[4] = {0,0,0,0};
-int schedEndHour[4] = {0,0,0,0};
-int schedEndMin[4] = {0,0,0,0};
-
-// NTP Client for accurate time
-WiFiUDP ntpUDP;
-NTPClient timeClient(ntpUDP, "asia.pool.ntp.org");
+// Scheduling is disabled (NTP removed)
 
 /* ========== FIREBASE ========== */
 FirebaseData fb_cmds, fbdo;
@@ -176,22 +164,6 @@ float measureRMSCurrentA(int adcPin){
   if (!isfinite(current) || current < 0.02) current = 0.0;
   if (current > 20.0) current = 20.0;
   return (float)current;
-}
-
-/* ========== TIME ========== */
-void initTime(){
-  configTime(0, 0, "pool.ntp.org", "time.nist.gov");
-  Serial.print("Getting time");
-  for (int i=0; i<100; i++){
-    time_t now = time(nullptr);
-    if (now > 1600000000){ timeReady = true; Serial.println(" OK"); return; }
-    Serial.print("."); delay(100);
-  }
-  Serial.println(" Failed");
-}
-unsigned long long epochMillis() {
-  struct timeval tv; gettimeofday(&tv, nullptr);
-  return (unsigned long long)tv.tv_sec * 1000ULL + (tv.tv_usec / 1000ULL);
 }
 
 /* ========== ENERGY ROLLOVER / SAVE ========== */
@@ -337,28 +309,7 @@ bool desiredForChannel(uint8_t ch){
     }
   }
 
-  // PRIORITY 4: Schedule
-  timeClient.update();
-  int currentHour = timeClient.getHours();
-  int currentMinute = timeClient.getMinutes();
-  
-  // Schedule match: turn ON at start time
-  if (currentHour == schedStartHour[ch] && currentMinute == schedStartMin[ch]) {
-    if (startInd[ch] == false) {
-      startInd[ch] = true;
-      activeControl[ch] = SCHEDULE;
-      Serial.printf("[PRIORITY] CH%d: Schedule ON time match\n", ch);
-      return true;
-    }
-  }
-  // Schedule match: turn OFF at end time
-  else if (currentHour == schedEndHour[ch] && currentMinute == schedEndMin[ch]) {
-    endInd[ch] = true;
-    startInd[ch] = false;
-    activeControl[ch] = SCHEDULE;
-    Serial.printf("[PRIORITY] CH%d: Schedule OFF time match\n", ch);
-    return false;
-  }
+  // PRIORITY 4: Schedule is disabled (NTP removed)
 
   // PRIORITY 5: Mobile switch (lowest priority control)
   if (mobileSwitch[ch] == "A") {
@@ -475,7 +426,6 @@ void publishState(){
     Firebase.RTDB.setString(&fbdo, controlPath.c_str(), controlTypeStr);
   }
   uint32_t now = millis();
-  json.set("timestamp_epoch_ms", (double)epochMillis());
   json.set("timestamp_ms", (long long)millis());
 
   // If nothing changed and we recently published, skip writing to reduce DB churn.
@@ -713,13 +663,6 @@ void setup(){
     Serial.println(" Failed to connect (timeout). Continuing; will retry in background.");
   }
   WiFi.setAutoReconnect(true);
-
-  // Initialize NTP Client for accurate time
-  timeClient.begin();
-  timeClient.setTimeOffset(5 * 3600 + 30 * 60); // Sri Lanka timezone offset (+5:30)
-  
-  // Time / prefs (restore energy if you want)
-  initTime();
 
   // Firebase
   fbconf.api_key = API_KEY;
