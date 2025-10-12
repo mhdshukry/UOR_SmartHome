@@ -87,6 +87,9 @@ let lastState = {
   energy_kwh_month: [0, 0, 0, 0],
   energy_kwh_last_month: [0, 0, 0, 0],
   manual_switch: [false, false, false, false],
+  web_override_active: [false, false, false, false],
+  web_override_value: [false, false, false, false],
+  power_forced_off_by_manual: [false, false, false, false],
   auto_light: false,
   timestamp_ms: 0, // we'll store epoch here too when present
 };
@@ -125,9 +128,13 @@ function renderQuick() {
   root.innerHTML = "";
 
   DEV.filter((d) => d.name.toLowerCase().includes(query)).forEach((d) => {
-    const webOn = !!lastState.relays?.[d.id]; // relays[] == actual output
-    const manualOn = !!lastState.manual_switch?.[d.id];
-    const deviceActuallyOn = webOn; // ✅ reflect real relay
+  const webOn = !!lastState.relays?.[d.id]; // relays[] == actual output
+  const manualOn = !!lastState.manual_switch?.[d.id];
+  const webOverrideActive = !!lastState.web_override_active?.[d.id];
+  const webOverrideValue = !!lastState.web_override_value?.[d.id];
+  const forcedOffByManual = !!lastState.power_forced_off_by_manual?.[d.id];
+  // Device actual state is from relays; but we show labels when override is active
+  const deviceActuallyOn = webOn; // authoritative
 
     const temperature = lastState.temperature?.[d.id] ?? 20;
     const currentA = Number(lastState.current?.[d.id] || 0);
@@ -146,11 +153,13 @@ function renderQuick() {
           manualOn ? "info" : ""
         }" title="Manual Switch Status">Manual: ${manualOn ? "ON" : "OFF"}</div>
       </div>
+       ${webOverrideActive ? `<div style="margin-top:6px;font-size:11px;color:#666;text-align:center">Override: Web set ${webOverrideValue ? 'ON' : 'OFF'}</div>` : ''}
       <div class="device-status" style="text-align:center;margin:4px 0;font-weight:bold;color:${
         deviceActuallyOn ? "#4CAF50" : "#f44336"
       };">
         Device: ${deviceActuallyOn ? "ON" : "OFF"}
       </div>
+      ${forcedOffByManual ? `<div style="margin-top:6px;font-size:11px;color:#b00020;text-align:center">Power: OFF (manual forced)</div>` : ''}
       <div class="metrics-row">
         <div class="metric-item">Current: ${currentA.toFixed(2)} A</div>
         <div class="metric-item">Power: ${powerW.toFixed(1)} W</div>
@@ -188,6 +197,9 @@ function renderDeviceDetails() {
   const ch = selectedDevice.id;
   const webOn = !!lastState.relays?.[ch]; // actual output
   const manualOn = !!lastState.manual_switch?.[ch];
+  const webOverrideActive = !!lastState.web_override_active?.[ch];
+  const webOverrideValue = !!lastState.web_override_value?.[ch];
+  const forcedOffByManual = !!lastState.power_forced_off_by_manual?.[ch];
   const temperature = lastState.temperature?.[ch] ?? 20;
   const current = Number(lastState.current?.[ch] || 0);
   const power = Number(lastState.power?.[ch] || 0);
@@ -209,6 +221,13 @@ function renderDeviceDetails() {
     manualOn ? "ON" : "OFF"
   }</div>
       </div>
+      ${webOverrideActive ? `
+      <div class="status-item">
+        <span class="status-label">Override (Web)</span>
+        <div class="pill ${webOverrideValue ? 'ok' : 'bad'}">${webOverrideValue ? 'ON' : 'OFF'}</div>
+      </div>
+      <div class="status-item"><span class="status-label">Power</span><span class="value">${webOverrideActive && !webOverrideValue ? 'OFF (web override)' : (webOn ? 'ON' : 'OFF')}</span></div>
+      ` : ''}
       <div class="status-item"><span class="status-label">Power</span><span class="value">${power.toFixed(
         0
       )} W</span></div>
@@ -274,14 +293,16 @@ function renderDeviceDetails() {
     }
   `;
 
-  $("btnToggle")?.addEventListener("click", () => toggleDevice(ch));
-  wrap
-    .querySelectorAll(".timer-btn")
-    .forEach((b) =>
-      b.addEventListener("click", () =>
-        setQuickTimer(ch, Number(b.dataset.min))
-      )
-    );
+  // after rendering device details HTML, attach btn and disable if pending
+  const btnEl = $("btnToggle");
+  if (btnEl) {
+    if (pendingCommands.has(ch)) {
+      btnEl.disabled = true;
+      btnEl.textContent = (pendingCommands.get(ch).wanted ? "Awaiting..." : "Awaiting...");
+    }
+    btnEl.addEventListener("click", () => toggleDevice(ch));
+  }
+
   $("btnSetTimer")?.addEventListener("click", () => setCustomTimer(ch));
   if (ch === 3) {
     $("btnAutoOn")?.addEventListener("click", () =>
@@ -832,6 +853,13 @@ onValue(
         lastState.energy_kwh_last_month = v.energy_kwh_last_month;
       if (Array.isArray(v.manual_switch) && v.manual_switch.length >= 4)
         lastState.manual_switch = v.manual_switch;
+      if (Array.isArray(v.web_override_active) && v.web_override_active.length >= 4)
+        lastState.web_override_active = v.web_override_active;
+      if (Array.isArray(v.web_override_value) && v.web_override_value.length >= 4)
+        lastState.web_override_value = v.web_override_value;
+      // New: reflect firmware's 'power_forced_off_by_manual' flag into UI state
+      if (Array.isArray(v.power_forced_off_by_manual) && v.power_forced_off_by_manual.length >= 4)
+        lastState.power_forced_off_by_manual = v.power_forced_off_by_manual;
       if (Array.isArray(v.temperature) && v.temperature.length >= 4)
         lastState.temperature = v.temperature;
       if (typeof v.auto_light === "boolean")

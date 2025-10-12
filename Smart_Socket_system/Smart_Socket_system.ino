@@ -60,6 +60,11 @@ bool  webOverrideValue[4]  = {false,false,false,false};
 bool  timerOn[4] = {false,false,false,false};
 bool  autoOn[4]  = {false,false,false,false};
 
+// When a user manually toggles ON while web had forced ON, firmware will
+// clear the web override and force the relay OFF; we record this per-channel
+// so the UI can show "Power off" under the manual switch.
+bool powerForcedOffByManual[4] = {false,false,false,false};
+
 float currentA[4]     = {0,0,0,0};
 float powerW[4]       = {0,0,0,0};
 float currentVoltage  = BASE_VOLTAGE;
@@ -94,6 +99,8 @@ void setRelay(uint8_t ch, bool on){
   if (ch > 3) return;
   relayState[ch] = on;
   digitalWrite(RELAY_PINS[ch], on ? RELAY_ACTIVE_LEVEL : !RELAY_ACTIVE_LEVEL);
+  // If relay is turned ON, clear any manual-forced-off marker
+  if (on) powerForcedOffByManual[ch] = false;
   Serial.printf("[RELAY] CH%d -> %s\n", ch, on ? "ON" : "OFF");
 }
 
@@ -163,6 +170,7 @@ bool desiredForChannel(uint8_t ch){
 void publishState(){
   FirebaseJson json;
   FirebaseJsonArray arRel, arCur, arPow, arD, arM, arPM, arMan, arWOA, arWOV;
+  FirebaseJsonArray arPFBM;
 
   for (int i=0;i<4;i++){
     arRel.add(relayState[i]);
@@ -174,6 +182,7 @@ void publishState(){
     arMan.add(manualLevel[i]);
     arWOA.add(webOverrideActive[i]);
     arWOV.add(webOverrideValue[i]);
+    arPFBM.add(powerForcedOffByManual[i]);
   }
 
   json.set("relays", arRel);
@@ -185,6 +194,7 @@ void publishState(){
   json.set("manual_switch", arMan);
   json.set("web_override_active", arWOA);
   json.set("web_override_value",  arWOV);
+  json.set("power_forced_off_by_manual", arPFBM);
   json.set("auto_light", autoLightEnabled);
   json.set("voltage", currentVoltage);
   json.set("timestamp_epoch_ms", (double)epochMillis());
@@ -378,6 +388,17 @@ void loop(){
         lastSwitchChangeMs[ch] = now;
         manualLevel[ch] = raw;
         manualChanged = true;
+      }
+
+      // If manual was turned ON while web override is active and web wanted ON,
+      // we interpret this as the user forcing the device OFF: clear web
+      // override, turn the relay OFF, and mark powerForcedOffByManual.
+      if (manualLevel[ch] && webOverrideActive[ch] && webOverrideValue[ch]){
+        Serial.printf("[MANUAL OVERRIDE] CH%d manual ON while web ON - forcing OFF and clearing web override\n", ch);
+        webOverrideActive[ch] = false;
+        webOverrideValue[ch] = false;
+        powerForcedOffByManual[ch] = true;
+        setRelay(ch, false);
       }
 
       // Auto-release only if enabled
