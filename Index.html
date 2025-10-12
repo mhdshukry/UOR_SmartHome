@@ -23,24 +23,16 @@
       <header>
         <div class="brand">UOR Home</div>
         <div id="connectionStatus" style="font-size: 12px; color: #666">
-          🔴 ESP32 Disconnected
+          🔴 ESP32 Offline
         </div>
         <nav class="rooms" aria-label="Rooms">
           <button class="active">Kitchen</button>
         </nav>
         <div class="search">
           <input id="search" placeholder="Search devices" />
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="20"
-            height="20"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
+          <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"
+            viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="11" cy="11" r="8" />
             <path d="m21 21-4.3-4.3" />
           </svg>
@@ -49,110 +41,37 @@
 
       <!-- Connection Test Panel -->
       <section class="card pad" style="margin-top: 14px; background: #f8f9fa">
-        <div
-          style="
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 10px;
-          "
-        >
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
           <h3 style="margin: 0; color: #333">Connection Tests</h3>
           <div style="font-size: 12px; color: #666">Diagnostic Tools</div>
         </div>
-        <div
-          style="
-            display: grid;
-            grid-template-columns: 1fr 1fr 1fr 1fr;
-            gap: 6px;
-          "
-        >
-          <button
-            onclick="testFirebaseConnection()"
-            style="
-              padding: 6px 8px;
-              background: #4caf50;
-              color: white;
-              border: none;
-              border-radius: 4px;
-              cursor: pointer;
-              font-size: 12px;
-            "
-            title="Test Firebase ↔ Website connection"
-          >
-            🔥 Firebase
-          </button>
-          <button
-            onclick="testESP32Connection()"
-            style="
-              padding: 6px 8px;
-              background: #2196f3;
-              color: white;
-              border: none;
-              border-radius: 4px;
-              cursor: pointer;
-              font-size: 12px;
-            "
-            title="Test ESP32 ↔ Firebase connection"
-          >
-            🔌 ESP32
-          </button>
-          <button
-            onclick="debugFirebaseData()"
-            style="
-              padding: 6px 8px;
-              background: #ff9800;
-              color: white;
-              border: none;
-              border-radius: 4px;
-              cursor: pointer;
-              font-size: 12px;
-            "
-            title="Debug Firebase data structure"
-          >
-            🔍 Debug
-          </button>
-          <button
-            onclick="forceRefreshESP32()"
-            style="
-              padding: 6px 8px;
-              background: #9c27b0;
-              color: white;
-              border: none;
-              border-radius: 4px;
-              cursor: pointer;
-              font-size: 12px;
-            "
-            title="Force refresh ESP32 data"
-          >
-            🔄 Refresh
-          </button>
+        <div style="display: grid; grid-template-columns: 1fr 1fr 1fr 1fr; gap: 6px;">
+          <button onclick="testFirebaseConnection()"
+            style="padding: 6px 8px; background: #4caf50; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 12px;"
+            title="Test Firebase ↔ Website connection">🔥 Firebase</button>
+          <button onclick="testESP32Connection()"
+            style="padding: 6px 8px; background: #2196f3; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 12px;"
+            title="Test ESP32 ↔ Firebase connection">🔌 ESP32</button>
+          <button onclick="debugFirebaseData()"
+            style="padding: 6px 8px; background: #ff9800; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 12px;"
+            title="Debug Firebase data structure">🔍 Debug</button>
+          <button onclick="forceRefreshESP32()"
+            style="padding: 6px 8px; background: #9c27b0; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 12px;"
+            title="Force refresh ESP32 data">🔄 Refresh</button>
         </div>
       </section>
 
       <!-- Top metrics -->
       <section class="grid cols-2" aria-label="Usage metrics">
         <div class="card metric pad" id="energyCard">
-          <div class="meta">
-            <span>Energy Usage</span><span>Target 700 kWh</span>
-          </div>
-          <div class="row">
-            <span>Today</span><span id="energyToday">0.000 kWh</span>
-          </div>
-          <div class="row">
-            <span>Now</span><span id="energyNow">0.000 kWh</span>
-          </div>
+          <div class="meta"><span>Energy Usage</span><span>Target 700 kWh</span></div>
+          <div class="row"><span>Today</span><span id="energyToday">0.000 kWh</span></div>
+          <div class="row"><span>Now</span><span id="energyNow">0.000 kWh</span></div>
         </div>
         <div class="card metric pad" id="monthlyCard">
-          <div class="meta">
-            <span>Monthly Comparison</span><span>This vs Last</span>
-          </div>
-          <div class="row">
-            <span>This Month</span><span id="thisMonth">0.000 kWh</span>
-          </div>
-          <div class="row">
-            <span>Last Month</span><span id="lastMonth">0.000 kWh</span>
-          </div>
+          <div class="meta"><span>Monthly Comparison</span><span>This vs Last</span></div>
+          <div class="row"><span>This Month</span><span id="thisMonth">0.000 kWh</span></div>
+          <div class="row"><span>Last Month</span><span id="lastMonth">0.000 kWh</span></div>
         </div>
       </section>
 
@@ -170,16 +89,13 @@
             <div style="font-size: 48px; opacity: 0.3">📱</div>
             <p>Click on a device above to view controls and details</p>
           </div>
-          <!-- Priority Status Info -->
           <div class="priority-info" style="display: none; margin-top: 16px;">
             <div class="title" style="margin-bottom: 10px;">Control Status</div>
             <div class="priority-grid" style="display: grid; gap: 8px;">
-              <!-- Active Control -->
               <div class="priority-item" style="padding: 12px; background: #f8f9fa; border-radius: 8px;">
                 <div style="font-size: 12px; color: #666; margin-bottom: 4px;">Active Control</div>
                 <div class="active-control-type" style="font-weight: 600; color: #2196f3;">None</div>
               </div>
-              <!-- Priority List -->
               <div class="priority-list" style="padding: 12px; background: #f8f9fa; border-radius: 8px;">
                 <div style="font-size: 12px; color: #666; margin-bottom: 8px;">Priority Order</div>
                 <ol style="margin: 0; padding-left: 20px; font-size: 14px;">
@@ -190,7 +106,6 @@
                   <li>Mobile Switch</li>
                 </ol>
               </div>
-              <!-- Schedule Status -->
               <div class="schedule-status" style="padding: 12px; background: #f8f9fa; border-radius: 8px;">
                 <div style="font-size: 12px; color: #666; margin-bottom: 4px;">Schedule</div>
                 <div class="schedule-times" style="font-size: 14px;">
@@ -237,9 +152,7 @@
         <div class="head">
           <div>
             <div style="font-weight: 800">Monthly Consumption</div>
-            <div style="font-size: 12px; color: #7b88b6">
-              Last month vs This month comparison
-            </div>
+            <div style="font-size: 12px; color: #7b88b6">Last month vs This month comparison</div>
           </div>
           <div class="tabs" role="tablist">
             <button class="active" role="tab">Electric</button>
@@ -257,8 +170,7 @@
       window.__APP_CONFIG__ = {
         apiKey: "AIzaSyD41o4Q0SShDTve5d9OXWnhPhIHo1w8iE4",
         authDomain: "smart-socket-system-e2aa2.firebaseapp.com",
-        databaseURL:
-          "https://smart-socket-system-e2aa2-default-rtdb.asia-southeast1.firebasedatabase.app",
+        databaseURL: "https://smart-socket-system-e2aa2-default-rtdb.asia-southeast1.firebasedatabase.app",
         projectId: "smart-socket-system-e2aa2",
         storageBucket: "smart-socket-system-e2aa2.firebasestorage.app",
         messagingSenderId: "189563201399",
