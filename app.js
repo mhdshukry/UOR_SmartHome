@@ -419,7 +419,7 @@ function renderEnv() {
 
   if (l) {
     if (env.ldr_raw === 0 || env.ldr_raw === 1) {
-      l.textContent = env.ldr_raw ? "Bright" : "Dark";
+      l.textContent = env.ldr_raw ? "Dark" : "Bright";
     } else if (env.ldr_raw != null) {
       l.textContent = String(env.ldr_raw);
     } else {
