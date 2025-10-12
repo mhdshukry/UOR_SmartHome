@@ -1,333 +1,859 @@
-/* ----------------------------- Data Model ------------------------------ */
-// manualState: read-only physical switch; websiteState: controllable from UI
-const devices = [
-    { id: 'ac', name: 'A/C', icon: 'wind', type: 'ac', manualState: false, websiteState: false, powerW: 1200, temp: 24, brightness: null, supportsTimer: true },
-    { id: 'light', name: 'Light', icon: 'sun', type: 'light', manualState: false, websiteState: false, powerW: 12, temp: null, brightness: 70, supportsTimer: true },
-    // (new items will be pushed here)
+// app.js  (ES Module) — LIVE updates + dual-path manual_switch listener (UI unchanged)
+
+// Firebase v9 (modular) via CDN
+import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebase-app.js";
+import {
+  getDatabase,
+  ref,
+  onValue,
+  set,
+  off, // for unsubscribing in tests
+} from "https://www.gstatic.com/firebasejs/9.23.0/firebase-database.js";
+import {
+  getAuth,
+  signInAnonymously,
+} from "https://www.gstatic.com/firebasejs/9.23.0/firebase-auth.js";
+
+/* ---------- Firebase init (NON-BLOCKING AUTH) ---------- */
+const app = initializeApp(window.__APP_CONFIG__ || {});
+const db = getDatabase(app);
+
+// Try anonymous sign-in but do NOT block app if disabled in console
+try {
+  signInAnonymously(getAuth(app)).catch((e) =>
+    console.warn(
+      "[auth] anonymous sign-in failed (continuing):",
+      e?.message || e
+    )
+  );
+} catch (e) {
+  console.warn("[auth] sign-in threw (continuing):", e?.message || e);
+}
+
+/* ---------- Helpers ---------- */
+const $ = (id) => document.getElementById(id);
+const toast = (m) => {
+  const el = $("toast");
+  if (!el) {
+    alert(m);
+    return;
+  }
+  el.textContent = m;
+  el.classList.add("show");
+  setTimeout(() => el.classList.remove("show"), 1500);
+};
+
+// Prefer epoch ms (true wall time) if available, else treat snapshot as fresh
+function computeAgeMsFromState(obj) {
+  const epoch = Number(obj?.timestamp_epoch_ms);
+  if (Number.isFinite(epoch) && epoch > 1600000000000) {
+    return Date.now() - epoch;
+  }
+  // If no epoch, consider this snapshot fresh (we just received it)
+  return 0;
+}
+
+/* ---------- Connection Indicator ---------- */
+function updateConnectionIndicator(isConnected, dataAgeMs) {
+  const indicator = document.getElementById("connectionStatus");
+  if (!indicator) return;
+  if (isConnected && dataAgeMs < 60000) {
+    indicator.textContent = "🟢 ESP32 Live";
+    indicator.style.color = "#4CAF50";
+  } else if (dataAgeMs < 300000) {
+    indicator.textContent = "🟡 ESP32 Stale";
+    indicator.style.color = "#FF9800";
+  } else {
+    indicator.textContent = "🔴 ESP32 Offline";
+    indicator.style.color = "#f44336";
+  }
+}
+
+/* ---------- Devices (match firmware ch order) ---------- */
+const DEV = [
+  { id: 0, name: "Plug S3 (K1)", icon: "🔌", watt: 100 },
+  { id: 1, name: "Plug S2 (K2)", icon: "🔌", watt: 150 },
+  { id: 2, name: "Plug S1 (K3)", icon: "🔌", watt: 200 },
+  { id: 3, name: "Light (K4)", icon: "💡", watt: 60 },
 ];
-const usage = Object.fromEntries(devices.map(d => [d.id, { todayKwh: 0, monthKwh: 0 }]));
 
-// Countdown timers (one per device)
-// { deviceId, totalSec, remainingSec, intervalId }
-const countdowns = [];
-
-let selectedDeviceId = 'ac'; // default selected
-
-const iconPaths = {
-    music: 'M9 18V5l12-2v13',
-    wind: 'M4 12c3-2 7-2 10 0m2 0a3 3 0 1 0 3-3M2 16c3-1 6-1 9 0m4 0a2 2 0 1 0 2-2',
-    sun: 'M12 2v3m0 14v3m8-8h3M2 12H5m12.36 6.36 2.12 2.12M4.52 4.52 6.64 6.64M17.36 6.64 19.48 4.52M4.52 19.48 6.64 17.36M12 8a4 4 0 1 1 0 8 4 4 0 0 1 0-8z',
-    wifi: 'M2 8c6-6 14-6 20 0M5 11c4-4 10-4 14 0M8 14c2-2 6-2 8 0M12 18h.01',
-    droplets: 'M7 12c2-3 3-5 5-7 2 2 3 4 5 7 1 2 0 5-2 6a5 5 0 0 1-6 0c-2-1-3-4-2-6z'
+/* ---------- Live state ---------- */
+let selectedDevice = null;
+let lastState = {
+  relays: [false, false, false, false],
+  current: [0, 0, 0, 0],
+  power: [0, 0, 0, 0],
+  energy_kwh: [0, 0, 0, 0],
+  energy_kwh_month: [0, 0, 0, 0],
+  energy_kwh_last_month: [0, 0, 0, 0],
+  manual_switch: [false, false, false, false],
+  auto_light: false,
+  timestamp_ms: 0, // we'll store epoch here too when present
 };
+let env = { temp_c: null, ldr_raw: null, motion: false };
 
-const $ = (sel, root = document) => root.querySelector(sel);
-const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
-function toast(msg) {
-    const t = $('#toast'); t.textContent = msg; t.classList.add('show');
-    clearTimeout(t._hide); t._hide = setTimeout(() => t.classList.remove('show'), 2000);
+// render scheduler to avoid double-renders when both listeners fire closely
+let renderScheduled = false;
+function scheduleRender() {
+  if (renderScheduled) return;
+  renderScheduled = true;
+  requestAnimationFrame(() => {
+    renderQuick();
+    renderConsumption();
+    renderEnv();
+    updateMonthlyChart();
+    if (selectedDevice) renderDeviceDetails();
+    renderScheduled = false;
+  });
 }
 
-function save() {
-    localStorage.setItem('smartHomeV4', JSON.stringify({
-        devices, usage,
-        countdowns: countdowns.map(c => ({ deviceId: c.deviceId, totalSec: c.totalSec, remainingSec: c.remainingSec }))
-    }));
+/* ---------- Renderers (UI unchanged) ---------- */
+function fmtA(ch) {
+  return `${Number(lastState.current?.[ch] || 0).toFixed(2)} A`;
 }
-function load() {
-    try {
-        const s = JSON.parse(localStorage.getItem('smartHomeV4'));
-        if (s?.devices) s.devices.forEach(sd => {
-            const d = devices.find(x => x.id === sd.id);
-            if (d) Object.assign(d, sd);
-            else { devices.push(sd); usage[sd.id] = { todayKwh: 0, monthKwh: 0 }; }
-        });
-        if (s?.usage) Object.keys(s.usage).forEach(id => usage[id] = s.usage[id]);
-    } catch { }
+function fmtW(ch) {
+  return `${Number(lastState.power?.[ch] || 0).toFixed(0)} W`;
 }
 
-/* --------------------------- Quick Actions UI -------------------------- */
-function makeIcon(path) {
-    return `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`
-}
-function renderQuickActions(filter = "") {
-    const qa = $('#quickActions'); qa.innerHTML = '';
+function renderQuick() {
+  const root = $("quickActions");
+  if (!root) return;
+  const query = ($("search")?.value || "").toLowerCase();
+  root.innerHTML = "";
 
-    // AC + Light first
-    ['ac', 'light', ...devices.filter(d => !['ac', 'light'].includes(d.id)).map(d => d.id)].forEach(id => {
-        const d = devices.find(x => x.id === id);
-        if (!d) return;
-        if (!d.name.toLowerCase().includes(filter.toLowerCase())) return;
-        const btn = document.createElement('button');
-        btn.className = 'qa-btn';
-        btn.innerHTML = `${makeIcon(iconPaths[d.icon] || iconPaths.sun)}<small>${d.name}</small>`;
-        btn.addEventListener('click', () => openDevice(d.id));
-        qa.appendChild(btn);
-    });
+  DEV.filter((d) => d.name.toLowerCase().includes(query)).forEach((d) => {
+    const webOn = !!lastState.relays?.[d.id]; // relays[] == actual output
+    const manualOn = !!lastState.manual_switch?.[d.id];
+    const deviceActuallyOn = webOn; // ✅ reflect real relay
 
-    // Add New button
-    const add = document.createElement('button');
-    add.className = 'qa-btn qa-add';
-    add.innerHTML = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg><small>Add New</small>`;
-    add.addEventListener('click', openAddModal);
-    qa.appendChild(add);
-}
-$('#search').addEventListener('input', e => renderQuickActions(e.target.value));
+    const temperature = lastState.temperature?.[d.id] ?? 20;
+    const currentA = Number(lastState.current?.[d.id] || 0);
+    const powerW = Number(lastState.power?.[d.id] || 0);
 
-/* ---------------------- Device Controls (Column 1) --------------------- */
-function openDevice(id) {
-    selectedDeviceId = id;
-    renderDeviceControls(devices.find(x => x.id === id));
-    renderConsumptionPanel(id);
-    renderTimersPanel();
-}
-
-function renderDeviceControls(device) {
-    const slot = $('#deviceDetail'); slot.innerHTML = '';
-    const title = el('div', 'title', device.name);
-    const top = el('div', 'row');
-    top.appendChild(el('span', 'pill ' + (device.manualState ? 'ok' : 'bad'), 'Manual: ' + (device.manualState ? 'ON' : 'OFF')));
-    const effective = device.manualState || device.websiteState;
-    top.appendChild(el('span', 'pill ' + (effective ? 'ok' : 'bad'), 'Device: ' + (effective ? 'ON' : 'OFF')));
-    slot.append(title, top);
-
-    const ctrl = el('div', 'row');
-    const web = el('span', 'pill info', 'Website: ' + (device.websiteState ? 'ON' : 'OFF')); ctrl.appendChild(web);
-    const onBtn = el('button', 'btn small', 'ON via Website');
-    const offBtn = el('button', 'btn small ghost', 'Turn OFF');
-    onBtn.onclick = () => { device.websiteState = true; save(); refreshUI(device.id); toast(device.name + ' turned ON (website)'); };
-    offBtn.onclick = () => { device.websiteState = false; stopCountdown(device.id); save(); refreshUI(device.id); toast(device.name + ' turned OFF (website)'); };
-    ctrl.append(onBtn, offBtn); slot.appendChild(ctrl);
-
-    // Device specific sliders
-    if (device.type === 'ac') {
-        const r = el('div', 'row'); r.append(el('span', '', 'Temperature'), el('strong', '', `${device.temp}°C`)); slot.appendChild(r);
-        const range = el('input', 'slider'); range.type = 'range'; range.min = 16; range.max = 30; range.value = device.temp;
-        range.oninput = () => { device.temp = +range.value; r.lastChild.textContent = `${device.temp}°C`; save(); };
-        slot.appendChild(range);
-    }
-    if (device.type === 'light') {
-        const r = el('div', 'row'); r.append(el('span', '', 'Brightness'), el('strong', '', `${device.brightness}%`)); slot.appendChild(r);
-        const range = el('input', 'slider'); range.type = 'range'; range.min = 0; range.max = 100; range.value = device.brightness;
-        range.oninput = () => { device.brightness = +range.value; r.lastChild.textContent = `${device.brightness}%`; save(); };
-        slot.appendChild(range);
-    }
-
-    // Modern timer SETUP (no running ring here)
-    if (device.supportsTimer) {
-        slot.appendChild(el('div', 'muted', 'Timer appears in “Active Timers” on the right.'));
-        const setup = el('div', 'timer-setup');
-        const segH = el('div', 'seg'); segH.innerHTML = '<strong>Hours</strong>'; const ih = el('input'); ih.type = 'number'; ih.min = '0'; ih.max = '24'; ih.placeholder = '0'; segH.appendChild(ih);
-        const segM = el('div', 'seg'); segM.innerHTML = '<strong>Minutes</strong>'; const im = el('input'); im.type = 'number'; im.min = '0'; im.max = '59'; im.placeholder = '0'; segM.appendChild(im);
-
-        const presets = el('div', 'presets');
-        ['15m', '30m', '1h', '2h'].forEach(p => {
-            const c = el('button', 'chip', p);
-            c.onclick = () => {
-                if (p.endsWith('m')) { ih.value = '0'; im.value = p.replace('m', ''); }
-                else { ih.value = p.replace('h', ''); im.value = '0'; }
-            };
-            presets.appendChild(c);
-        });
-
-        const startBtn = el('button', 'btn small', 'Start');
-        const stopBtn = el('button', 'btn small ghost', 'Stop');
-
-        startBtn.onclick = () => {
-            const h = parseInt(ih.value || '0', 10); const m = parseInt(im.value || '0', 10);
-            const total = h * 3600 + m * 60;
-            if (!total) { toast('Enter hours/minutes'); return; }
-            startCountdown(device.id, total);
-            device.websiteState = true;
-            save(); refreshUI(device.id); toast(`${device.name} ON for ${h ? h + 'h ' : ''}${m ? m + 'm' : ''}`);
-        };
-        stopBtn.onclick = () => { stopCountdown(device.id); device.websiteState = false; save(); refreshUI(device.id); toast(`${device.name} timer stopped`); };
-
-        setup.append(segH, segM, startBtn, stopBtn, presets);
-        slot.appendChild(setup);
-    }
-}
-
-function el(tag, cls = '', text = '') {
-    const x = document.createElement(tag); if (cls) x.className = cls; if (text) x.textContent = text; return x;
-}
-
-/* ----------------------- Column 2: Consumption ------------------------- */
-function renderConsumptionPanel(deviceId) {
-    const slot = $('#deviceConsumption'); slot.innerHTML = '';
-    const d = devices.find(x => x.id === deviceId);
-    const u = usage[deviceId] || { todayKwh: 0, monthKwh: 0 };
-    const currentKW = (d.manualState || d.websiteState) ? (d.powerW || 0) / 1000 : 0;
-
-    slot.appendChild(el('div', 'title', `${d.name} — Consumption`));
-    const wrap = el('div', 'cons-tiles');
-    wrap.innerHTML = `
-    <div class="tile"><div class="name">Current</div><div class="big">${currentKW.toFixed(2)} kW</div><div style="font-size:12px;color:#7b88b6">Shows 0 when OFF</div></div>
-    <div class="tile"><div class="name">Today</div><div class="big" id="cToday">${u.todayKwh.toFixed(2)} kWh</div></div>
-    <div class="tile"><div class="name">This month</div><div class="big" id="cMonth">${u.monthKwh.toFixed(2)} kWh</div></div>
-  `;
-    slot.appendChild(wrap);
-}
-
-// Update consumption while devices are effectively ON
-let lastTick = Date.now();
-setInterval(() => {
-    const now = Date.now(); const deltaH = (now - lastTick) / 3600000; lastTick = now;
-    devices.forEach(d => {
-        const on = d.manualState || d.websiteState;
-        if (on && d.powerW > 0) {
-            const add = (d.powerW / 1000) * deltaH;
-            (usage[d.id] ||= { todayKwh: 0, monthKwh: 0 });
-            usage[d.id].todayKwh += add;
-            usage[d.id].monthKwh += add;
+    const btn = document.createElement("button");
+    btn.className = `qa-btn ${selectedDevice?.id === d.id ? "selected" : ""}`;
+    btn.innerHTML = `
+      <div style="font-size:22px">${d.icon}</div>
+      <small>${d.name}</small>
+      <div class="status-row">
+        <div class="pill ${
+          webOn ? "ok" : ""
+        }" title="Web Control Status">Web: ${webOn ? "ON" : "OFF"}</div>
+        <div class="pill ${
+          manualOn ? "info" : ""
+        }" title="Manual Switch Status">Manual: ${manualOn ? "ON" : "OFF"}</div>
+      </div>
+      <div class="device-status" style="text-align:center;margin:4px 0;font-weight:bold;color:${
+        deviceActuallyOn ? "#4CAF50" : "#f44336"
+      };">
+        Device: ${deviceActuallyOn ? "ON" : "OFF"}
+      </div>
+      <div class="metrics-row">
+        <div class="metric-item">Current: ${currentA.toFixed(2)} A</div>
+        <div class="metric-item">Power: ${powerW.toFixed(1)} W</div>
+        ${
+          d.id < 3
+            ? `<div class="metric-item">Temp: ${Number(temperature).toFixed(
+                1
+              )}°C</div>`
+            : ""
         }
-    });
-    save();
-    if (selectedDeviceId) renderConsumptionPanel(selectedDeviceId);
-}, 1000);
-
-/* ---------------------- Column 3: Timers + Rings ----------------------- */
-function ringColorSteps(p) { if (p > 0.75) return '#16a34a'; if (p > 0.50) return '#eab308'; if (p > 0.25) return '#f97316'; return '#ef4444'; }
-function mmss(s) { const m = String(Math.floor(s / 60)).padStart(2, '0'); const sec = String(s % 60).padStart(2, '0'); return `${m}:${sec}`; }
-
-function startCountdown(deviceId, totalSec) {
-    stopCountdown(deviceId); // one per device
-    const item = { deviceId, totalSec, remainingSec: totalSec, intervalId: null };
-    item.intervalId = setInterval(() => {
-        item.remainingSec -= 1;
-        const p = Math.max(0, Math.min(1, item.remainingSec / item.totalSec));
-        const fg = document.getElementById(`lfg-${deviceId}`);
-        const rem = document.getElementById(`lrem-${deviceId}`);
-        if (fg) { const r = 28, c = 2 * Math.PI * r; fg.style.strokeDashoffset = String((1 - p) * c); fg.style.stroke = ringColorSteps(p); }
-        if (rem) { rem.textContent = mmss(Math.max(0, item.remainingSec)); }
-        if (item.remainingSec <= 0) {
-            clearInterval(item.intervalId);
-            const d = devices.find(x => x.id === deviceId);
-            if (d) d.websiteState = false;
-            const i = countdowns.findIndex(x => x.deviceId === deviceId); if (i > -1) countdowns.splice(i, 1);
-            save(); refreshUI(deviceId); toast(`${d?.name || 'Device'} auto switched OFF`);
-        }
-    }, 1000);
-    countdowns.push(item);
-    renderTimersPanel();
-}
-
-function stopCountdown(deviceId) {
-    const i = countdowns.findIndex(c => c.deviceId === deviceId);
-    if (i > -1) { clearInterval(countdowns[i].intervalId); countdowns.splice(i, 1); }
-    const fg = document.getElementById(`lfg-${deviceId}`), rem = document.getElementById(`lrem-${deviceId}`);
-    if (fg) { const r = 28, c = 2 * Math.PI * r; fg.style.strokeDashoffset = c; fg.style.stroke = '#16a34a'; }
-    if (rem) { rem.textContent = '--:--'; }
-    renderTimersPanel();
-}
-
-function renderTimersPanel() {
-    const box = $('#timersScroll'); box.innerHTML = '';
-    if (countdowns.length === 0) { box.appendChild(el('div', 'empty', 'No active timers')); return; }
-    countdowns.forEach(c => {
-        const d = devices.find(x => x.id === c.deviceId);
-        const row = el('div', 'timer-row');
-
-        // ring
-        const r = 28, cper = 2 * Math.PI * r, p = Math.max(0, Math.min(1, c.remainingSec / c.totalSec));
-        const ring = document.createElement('div'); ring.className = 'ring-wrap';
-        ring.innerHTML = `
-      <svg class="ring" width="64" height="64" viewBox="0 0 64 64">
-        <circle class="ring-bg" cx="32" cy="32" r="${r}" fill="none" stroke-width="8"></circle>
-        <circle class="ring-fg" id="lfg-${d.id}" cx="32" cy="32" r="${r}" fill="none" stroke="${ringColorSteps(p)}" stroke-width="8" stroke-linecap="round" stroke-dasharray="${cper}" stroke-dashoffset="${(1 - p) * cper}"></circle>
-      </svg>
-      <div class="remaining" id="lrem-${d.id}">${mmss(c.remainingSec)}</div>
+      </div>
     `;
+    btn.onclick = (e) => {
+      e.preventDefault();
+      selectDevice(d);
+    };
+    root.appendChild(btn);
+  });
 
-        const text = el('div', '', `${d.name}`);
-        const stop = el('button', 'btn small ghost', 'Stop');
-        stop.onclick = () => { stopCountdown(d.id); d.websiteState = false; save(); refreshUI(d.id); };
-
-        row.append(ring, text, stop);
-        box.appendChild(row);
-    });
+  const add = document.createElement("button");
+  add.className = "qa-btn qa-add";
+  add.innerHTML = `<div style="font-size:24px">+</div><small>Add Device</small>`;
+  add.onclick = () => showAddDevicePopup();
+  root.appendChild(add);
 }
 
-function refreshUI(focusId) {
-    renderQuickActions($('#search').value);
-    if (focusId) { renderDeviceControls(devices.find(x => x.id === focusId)); renderConsumptionPanel(focusId); }
-    renderTimersPanel();
+function selectDevice(d) {
+  selectedDevice = d;
+  renderQuick();
+  renderDeviceDetails();
 }
 
-/* ----------------------------- Add New Modal --------------------------- */
-function openAddModal() { $('#modalAdd').style.display = 'flex'; }
-function closeAddModal() { $('#modalAdd').style.display = 'none'; }
-$('#addCancel').addEventListener('click', closeAddModal);
-$('#modalAdd').addEventListener('click', (e) => { if (e.target.id === 'modalAdd') closeAddModal(); });
-$('#addSave').addEventListener('click', () => {
-    const name = $('#addName').value.trim() || 'New Device';
-    const type = $('#addType').value;
-    const powerW = Math.max(0, parseInt($('#addPower').value || '0', 10));
-    const icon = $('#addIcon').value;
-    const id = name.toLowerCase().replace(/\s+/g, '-') + '-' + Math.random().toString(36).slice(2, 6);
+function renderDeviceDetails() {
+  if (!selectedDevice) return;
+  const ch = selectedDevice.id;
+  const webOn = !!lastState.relays?.[ch]; // actual output
+  const manualOn = !!lastState.manual_switch?.[ch];
+  const temperature = lastState.temperature?.[ch] ?? 20;
+  const current = Number(lastState.current?.[ch] || 0);
+  const power = Number(lastState.power?.[ch] || 0);
+  const energy = Number(lastState.energy_kwh?.[ch] || 0);
 
-    const base = { id, name, icon, type, manualState: false, websiteState: false, powerW, supportsTimer: true };
-    if (type === 'ac') { base.temp = 24; }
-    if (type === 'light') { base.brightness = 70; }
+  const wrap = $("deviceDetail");
+  if (!wrap) return;
 
-    devices.push(base);
-    usage[id] = { todayKwh: 0, monthKwh: 0 };
-    save();
-    closeAddModal();
-    renderQuickActions('');
-    openDevice(id);
-    toast('Item added: ' + name);
-});
+  wrap.innerHTML = `
+    <div class="title">${selectedDevice.icon} ${selectedDevice.name}</div>
+    <div class="device-status-grid">
+      <div class="status-item">
+        <span class="status-label">Web Control</span>
+        <div class="pill ${webOn ? "ok" : ""}">${webOn ? "ON" : "OFF"}</div>
+      </div>
+      <div class="status-item">
+        <span class="status-label">Manual Switch</span>
+        <div class="pill ${manualOn ? "info" : ""}">${
+    manualOn ? "ON" : "OFF"
+  }</div>
+      </div>
+      <div class="status-item"><span class="status-label">Power</span><span class="value">${power.toFixed(
+        0
+      )} W</span></div>
+      <div class="status-item"><span class="status-label">Current</span><span class="value">${current.toFixed(
+        2
+      )} A</span></div>
+      ${
+        ch < 3
+          ? `
+      <div class="status-item">
+        <span class="status-label">Temperature</span>
+        <span class="value ${
+          temperature > 35
+            ? "temp-hot"
+            : temperature > 30
+            ? "temp-warm"
+            : "temp-normal"
+        }">${Number(temperature).toFixed(1)}°C</span>
+      </div>`
+          : ""
+      }
+      <div class="status-item"><span class="status-label">Energy Today</span><span class="value">${energy.toFixed(
+        3
+      )} kWh</span></div>
+    </div>
 
-/* ----------------------------- Bottom Chart ---------------------------- */
-function daysInMonth(y, m) { return new Date(y, m + 1, 0).getDate(); }
-function randomSeries(n, base = 20, spread = 50) {
-    return Array.from({ length: n }, (_, i) => Math.max(0, Math.round(base + (Math.sin(i / 2) + 1) * spread / 2 + (Math.random() - 0.5) * spread / 3)));
+    <div class="control-section">
+      <button class="btn ${webOn ? "danger" : "primary"}" id="btnToggle">${
+    webOn ? "Turn OFF" : "Turn ON"
+  }</button>
+    </div>
+
+    <div class="title" style="margin-top: 20px">Timer Control</div>
+    <div class="timer-section">
+      <div class="quick-timers">
+        <button class="timer-btn" data-min="5">5 min</button>
+        <button class="timer-btn" data-min="15">15 min</button>
+        <button class="timer-btn" data-min="30">30 min</button>
+        <button class="timer-btn" data-min="60">1 hour</button>
+      </div>
+      <div class="custom-timer">
+        <input type="number" id="customMinutes" min="1" max="1440" placeholder="Minutes" style="width: 80px;" />
+        <button class="btn small" id="btnSetTimer">Set Timer</button>
+      </div>
+    </div>
+
+    ${
+      ch === 3
+        ? `
+    <div class="title" style="margin-top: 20px">Auto Light</div>
+    <div class="row">
+      <div>Motion-based control</div>
+      <div style="display:flex;gap:6px">
+        <button class="btn small ${
+          lastState.auto_light ? "" : "ghost"
+        }" id="btnAutoOn">Auto</button>
+        <button class="btn small ${
+          lastState.auto_light ? "ghost" : ""
+        }" id="btnAutoOff">Manual</button>
+      </div>
+    </div>`
+        : ""
+    }
+  `;
+
+  $("btnToggle")?.addEventListener("click", () => toggleDevice(ch));
+  wrap
+    .querySelectorAll(".timer-btn")
+    .forEach((b) =>
+      b.addEventListener("click", () =>
+        setQuickTimer(ch, Number(b.dataset.min))
+      )
+    );
+  $("btnSetTimer")?.addEventListener("click", () => setCustomTimer(ch));
+  if (ch === 3) {
+    $("btnAutoOn")?.addEventListener("click", () =>
+      set(ref(db, "/master/commands/mode/auto_light"), true)
+    );
+    $("btnAutoOff")?.addEventListener("click", () =>
+      set(ref(db, "/master/commands/mode/auto_light"), false)
+    );
+  }
 }
-const cctx = document.getElementById('consumptionChart'), now = new Date(), y = now.getFullYear(), m = now.getMonth();
-const dThis = daysInMonth(y, m), dLast = daysInMonth(y, m - 1);
-const labels = Array.from({ length: Math.max(dThis, dLast) }, (_, i) => String(i + 1));
-const sets = {
-    electric: { last: randomSeries(dLast, 8, 20), current: randomSeries(dThis, 10, 24) },
-    water: { last: randomSeries(dLast, 5, 14), current: randomSeries(dThis, 6, 16) }
-};
-let metric = 'electric';
-const chart = new Chart(cctx, {
-    type: 'line',
+
+function renderEnv() {
+  const t = $("envTemp"),
+    l = $("envLdr"),
+    m = $("envMotion");
+  if (t)
+    t.textContent = Number.isFinite(env.temp_c)
+      ? `${Number(env.temp_c).toFixed(1)} °C`
+      : "—";
+  if (l) l.textContent = env.ldr_raw ?? "—";
+  if (m) {
+    m.textContent = env.motion ? "Detected" : "No motion";
+    m.className = `pill ${env.motion ? "info" : ""}`;
+  }
+}
+
+function renderConsumption() {
+  const root = $("consTiles");
+  if (!root) return;
+
+  root.innerHTML = DEV.map((d) => {
+    const webOn = !!lastState.relays?.[d.id]; // actual output
+    const manualOn = !!lastState.manual_switch?.[d.id];
+    const deviceActuallyOn = webOn; // ✅ reflect real relay
+
+    const temperature = lastState.temperature?.[d.id] ?? 20;
+    const energyToday = Number(lastState.energy_kwh?.[d.id] || 0);
+    const energyMonth = Number(lastState.energy_kwh_month?.[d.id] || 0);
+    const powerW = Number(lastState.power?.[d.id] || 0);
+    const currentA = Number(lastState.current?.[d.id] || 0);
+    const kwhInstant = (powerW / 1000).toFixed(3);
+
+    return `
+      <div class="tile">
+        <div class="name">${d.icon} ${d.name}</div>
+        <div class="status ${deviceActuallyOn ? "on" : "off"}">${
+      deviceActuallyOn ? "ON" : "OFF"
+    }</div>
+        <div class="big">${kwhInstant} kWh</div>
+        <div class="metrics">
+          <span>Current: ${currentA.toFixed(2)} A</span>
+          <span>Power: ${powerW.toFixed(1)} W</span>
+          <span>Today: ${energyToday.toFixed(3)} kWh</span>
+          <span>Month: ${energyMonth.toFixed(3)} kWh</span>
+          ${d.id < 3 ? `<span>Temp: ${temperature.toFixed(1)}°C</span>` : ""}
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  const sum = (arr) => (arr || []).reduce((a, b) => a + Number(b || 0), 0);
+  const totalW = sum(lastState.power);
+  const totalToday = sum(lastState.energy_kwh);
+  const totalThisMonth = sum(lastState.energy_kwh_month);
+  const totalLastMonth = sum(lastState.energy_kwh_last_month);
+
+  $("energyNow") &&
+    ($("energyNow").textContent = `${(totalW / 1000).toFixed(3)} kWh`);
+  $("energyToday") &&
+    ($("energyToday").textContent = `${totalToday.toFixed(3)} kWh`);
+  $("thisMonth") &&
+    ($("thisMonth").textContent = `${totalThisMonth.toFixed(3)} kWh`);
+  $("lastMonth") &&
+    ($("lastMonth").textContent = `${totalLastMonth.toFixed(3)} kWh`);
+}
+
+/* ---------- Timers list (UI unchanged) ---------- */
+const timers = new Map();
+function pushTimer(ch, seconds) {
+  const end = Date.now() + seconds * 1000;
+  timers.set(ch, { end });
+  drawTimers();
+  setTimeout(() => {
+    timers.delete(ch);
+    drawTimers();
+  }, seconds * 1000 + 1100);
+}
+function drawTimers() {
+  const root = $("timersScroll");
+  if (!root) return;
+  root.innerHTML = "";
+  if (timers.size === 0) {
+    root.innerHTML = `<div class="empty">No active timers</div>`;
+    return;
+  }
+  for (const [ch, t] of timers.entries()) {
+    const remain = Math.max(0, Math.floor((t.end - Date.now()) / 1000));
+    const mins = Math.floor(remain / 60),
+      secs = remain % 60;
+    const circ = 2 * Math.PI * 28,
+      pct = remain > 0 ? remain / (remain + 1) : 0;
+    const dash = circ * (1 - pct);
+    const row = document.createElement("div");
+    row.className = "timer-row";
+    row.innerHTML = `
+      <div class="ring-wrap">
+        <svg class="ring" width="64" height="64">
+          <circle class="ring-bg" cx="32" cy="32" r="28" stroke-width="6" fill="none"/>
+          <circle class="ring-fg" cx="32" cy="32" r="28" stroke-width="6" fill="none"
+                  stroke="#2663ff" stroke-dasharray="${circ}" stroke-dashoffset="${dash}"/>
+        </svg>
+        <div class="remaining">${mins}:${secs.toString().padStart(2, "0")}</div>
+      </div>
+      <div style="flex:1">
+        <div style="font-weight:700">${DEV[ch]?.name ?? "CH" + ch}</div>
+        <div class="muted">Timer running</div>
+      </div>
+      <button class="btn small" data-cancel="${ch}">Cancel</button>
+    `;
+    root.appendChild(row);
+  }
+  root.querySelectorAll("button[data-cancel]").forEach((b) => {
+    b.onclick = () => {
+      const ch = Number(b.getAttribute("data-cancel"));
+      timers.delete(ch);
+      drawTimers();
+      set(ref(db, `/master/commands/timer/${ch}`), 0);
+      toast(`Timer cancelled: ${DEV[ch]?.name ?? "CH" + ch}`);
+    };
+  });
+}
+
+/* ---------- Monthly chart (UI unchanged) ---------- */
+let monthlyChart;
+(function initMonthlyChart() {
+  const ctx = document.getElementById("consumptionChart")?.getContext("2d");
+  if (!ctx) return;
+  const now = new Date();
+  const lastMonth = new Date(
+    now.getFullYear(),
+    now.getMonth() - 1,
+    1
+  ).toLocaleString("default", { month: "long" });
+  const thisMonth = now.toLocaleString("default", { month: "long" });
+  monthlyChart = new Chart(ctx, {
+    type: "bar",
     data: {
-        labels, datasets: [
-            { label: 'Last month', data: sets[metric].last, tension: .35, borderWidth: 2, pointRadius: 0 },
-            { label: 'This month', data: sets[metric].current, tension: .35, borderWidth: 2, pointRadius: 0 }
-        ]
+      labels: ["Total Consumption"],
+      datasets: [
+        {
+          label: lastMonth,
+          data: [0],
+          backgroundColor: "rgba(38, 99, 255, 0.6)",
+          borderColor: "rgba(38, 99, 255, 1)",
+          borderWidth: 1,
+        },
+        {
+          label: thisMonth,
+          data: [0],
+          backgroundColor: "rgba(45, 212, 255, 0.6)",
+          borderColor: "rgba(45, 212, 255, 1)",
+          borderWidth: 1,
+        },
+      ],
     },
     options: {
-        responsive: true, maintainAspectRatio: false,
-        plugins: { legend: { display: true, labels: { boxWidth: 10 } } },
-        scales: { y: { grid: { color: '#eef1ff' } }, x: { grid: { display: false } } }
-    }
-});
-$$('.tabs button').forEach(b => b.addEventListener('click', () => {
-    $$('.tabs button').forEach(x => x.classList.remove('active'));
-    b.classList.add('active');
-    metric = b.dataset.metric === 'all' ? 'electric' : b.dataset.metric;
-    chart.data.datasets[0].data = sets[metric].last;
-    chart.data.datasets[1].data = sets[metric].current;
-    chart.update();
-}));
-
-/* --------------------------------- Init -------------------------------- */
-load();
-renderQuickActions('');
-openDevice(selectedDeviceId);
-
-// top numbers demo update
-function updateTop() {
-    const t = (20 + Math.random() * 20).toFixed(1);
-    const mth = (220 + Math.random() * 40).toFixed(2);
-    document.getElementById('energyToday').textContent = t + ' kWh';
-    document.getElementById('energyMonth').textContent = mth + ' kWh';
-    const tg = Math.round(250 + Math.random() * 100), mg = Math.round(3800 + Math.random() * 600);
-    document.getElementById('waterToday').textContent = tg + ' GAL';
-    document.getElementById('waterMonth').textContent = mg + ' GAL';
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { display: true, position: "top" },
+        title: {
+          display: true,
+          text: "Monthly Energy Consumption Comparison (kWh)",
+        },
+      },
+      scales: {
+        y: {
+          beginAtZero: true,
+          title: { display: true, text: "Energy (kWh)" },
+        },
+      },
+    },
+  });
+})();
+function updateMonthlyChart() {
+  if (!monthlyChart) return;
+  const sum = (arr) => (arr || []).reduce((s, v) => s + Number(v || 0), 0);
+  monthlyChart.data.datasets[0].data = [sum(lastState.energy_kwh_last_month)];
+  monthlyChart.data.datasets[1].data = [sum(lastState.energy_kwh_month)];
+  monthlyChart.update();
 }
-updateTop(); setInterval(updateTop, 60000);
+
+/* ---------- Controls (called from UI) ---------- */
+window.toggleDevice = function (ch) {
+  const dev = DEV.find((d) => d.id === ch);
+  const currentState = !!lastState.relays?.[ch];
+  const newState = !currentState;
+
+  console.log(
+    `🔧 Toggling device ${ch} (${dev?.name}) from ${currentState} to ${newState}`
+  );
+  const commandRef = ref(db, `/master/commands/relay/${ch}`);
+
+  set(commandRef, newState)
+    .then(() => {
+      console.log(`✅ Command sent to ESP32 for device ${ch}: ${newState}`);
+      toast(`${dev?.name ?? "CH" + ch}: ${newState ? "ON" : "OFF"}`);
+      if (!lastState.relays) lastState.relays = [false, false, false, false];
+      lastState.relays[ch] = newState; // optimistic; will be corrected by live state
+      renderQuick();
+      if (selectedDevice) renderDeviceDetails();
+    })
+    .catch((error) => {
+      console.error(`❌ Toggle failed for device ${ch}:`, error);
+      toast("Command failed - check ESP32 connection");
+    });
+};
+
+window.setQuickTimer = function (ch, minutes) {
+  const dev = DEV.find((d) => d.id === ch);
+  const seconds = (minutes | 0) * 60;
+
+  console.log(`⏰ Setting timer for device ${ch}: ${minutes} minutes`);
+  set(ref(db, `/master/commands/relay/${ch}`), true)
+    .then(() => set(ref(db, `/master/commands/timer/${ch}`), seconds))
+    .then(() => {
+      console.log(`✅ Timer command sent to ESP32 for device ${ch}`);
+      toast(`Timer: ${dev?.name ?? "CH" + ch} ${minutes}m`);
+      pushTimer(ch, seconds);
+      if (!lastState.relays) lastState.relays = [false, false, false, false];
+      lastState.relays[ch] = true; // optimistic
+      renderQuick();
+      if (selectedDevice) renderDeviceDetails();
+    })
+    .catch((error) => {
+      console.error(`❌ Timer failed for device ${ch}:`, error);
+      toast("Timer command failed");
+    });
+};
+window.setCustomTimer = function (ch) {
+  const input = $("customMinutes");
+  const minutes = parseInt(input?.value, 10);
+  if (!minutes || minutes < 1 || minutes > 1440) {
+    toast("Please enter 1–1440 minutes");
+    return;
+  }
+  const seconds = minutes * 60;
+  set(ref(db, `/master/commands/relay/${ch}`), true)
+    .then(() => set(ref(db, `/master/commands/timer/${ch}`), seconds))
+    .then(() => {
+      toast(`Timer: ${DEV[ch]?.name ?? "CH" + ch} ${minutes}m`);
+      pushTimer(ch, seconds);
+      input.value = "";
+      renderDeviceDetails();
+    })
+    .catch(() => toast("Timer command failed"));
+};
+
+/* ---------- Add device popup (UI unchanged) ---------- */
+window.showAddDevicePopup = function () {
+  const p = document.createElement("div");
+  p.className = "popup-overlay";
+  p.innerHTML = `
+    <div class="popup-content">
+      <div class="popup-header">
+        <h3>Add New Device</h3>
+        <button class="close-btn" onclick="closePopup()">&times;</button>
+      </div>
+      <div class="popup-body">
+        <div class="form-group"><label>Device Name</label><input id="newDeviceName" placeholder="Enter device name"/></div>
+        <div class="form-group"><label>Icon</label>
+          <select id="newDeviceIcon">
+            <option value="🔌">🔌 Plug</option><option value="💡">💡 Light</option>
+            <option value="🌡️">🌡️ Heater</option><option value="❄️">❄️ AC</option>
+            <option value="📺">📺 TV</option><option value="🔊">🔊 Speaker</option>
+            <option value="💻">💻 Computer</option><option value="⚡">⚡ Other</option>
+          </select>
+        </div>
+        <div class="form-group"><label>Power Rating (Watts)</label><input type="number" id="newDeviceWatt" min="1" max="5000" placeholder="100"/></div>
+        <div class="form-group"><label>Channel (0-7)</label><input type="number" id="newDeviceChannel" min="0" max="7" placeholder="4"/></div>
+      </div>
+      <div class="popup-footer">
+        <button class="btn ghost" onclick="closePopup()">Cancel</button>
+        <button class="btn" onclick="addNewDevice()">Add Device</button>
+      </div>
+    </div>`;
+  document.body.appendChild(p);
+};
+window.closePopup = function () {
+  document.querySelector(".popup-overlay")?.remove();
+};
+window.addNewDevice = function () {
+  const name = $("newDeviceName").value.trim();
+  const icon = $("newDeviceIcon").value;
+  const watt = parseInt($("newDeviceWatt").value, 10) || 100;
+  const ch = parseInt($("newDeviceChannel").value, 10);
+  if (!name) return toast("Enter device name");
+  if (!Number.isInteger(ch) || ch < 0 || ch > 7)
+    return toast("Channel must be 0–7");
+  if (DEV.some((d) => d.id === ch)) return toast("Channel already in use");
+  DEV.push({ id: ch, name, icon, watt });
+  DEV.sort((a, b) => a.id - b.id);
+  toast(`Added ${name}`);
+  closePopup();
+  renderQuick();
+};
+
+/* ---------- Test/Debug helpers (unchanged behavior) ---------- */
+function testFirebaseConnection() {
+  console.log("🔥 Testing Firebase to Website connection...");
+  const testRef = ref(db, "/test/website_connection");
+  const timestamp = Date.now();
+
+  set(testRef, { test: true, timestamp, message: "Website connection test" })
+    .then(() => {
+      console.log("✅ Website can WRITE to Firebase");
+      toast("✅ Website → Firebase: Connected");
+      onValue(
+        testRef,
+        (snapshot) => {
+          const data = snapshot.val();
+          if (data && data.timestamp === timestamp) {
+            console.log("✅ Website can READ from Firebase:", data);
+            toast("✅ Firebase → Website: Connected");
+          }
+        },
+        { onlyOnce: true }
+      );
+    })
+    .catch((error) => {
+      console.error("❌ Website to Firebase failed:", error);
+      toast("❌ Website → Firebase: Failed");
+    });
+}
+
+function testESP32Connection() {
+  console.log("🔌 Testing ESP32 to Firebase connection...");
+
+  let lastAgeOk = false;
+  let connectionTimeout;
+
+  // 1) Check current snapshot
+  const stateRef = ref(db, "/master/state");
+  onValue(
+    stateRef,
+    (snapshot) => {
+      const data = snapshot.val();
+      console.log("📊 Current Firebase data:", data);
+
+      if (!data) {
+        console.log("❌ No data found at /master/state");
+        toast("❌ ESP32: No data in Firebase");
+        return;
+      }
+
+      const age = computeAgeMsFromState(data);
+      console.log("⏰ Data age:", Math.round(age / 1000), "seconds");
+
+      if (age > 60000) {
+        console.log("⚠️ ESP32 data is stale (>60s)");
+        toast(`⚠️ ESP32: Data is ${Math.round(age / 1000)}s old`);
+      } else {
+        console.log("✅ ESP32 is sending fresh data to Firebase");
+        toast("✅ ESP32 → Firebase: Active");
+        clearTimeout(connectionTimeout);
+        lastAgeOk = true;
+      }
+    },
+    { onlyOnce: true }
+  );
+
+  // 2) Watch for fresh epoch updates for 15s
+  console.log("👀 Monitoring for ESP32 updates...");
+  const tsRef = ref(db, "/master/state/timestamp_epoch_ms");
+  const cb = (snapshot) => {
+    const epoch = Number(snapshot.val());
+    if (Number.isFinite(epoch) && epoch > 1600000000000) {
+      console.log("🔄 ESP32 sent new epoch data:", epoch);
+      toast("✅ ESP32 → Firebase: Live updates detected");
+      clearTimeout(connectionTimeout);
+      off(tsRef, cb);
+    }
+  };
+  onValue(tsRef, cb);
+
+  connectionTimeout = setTimeout(() => {
+    if (!lastAgeOk) {
+      console.log("⚠️ ESP32 not sending fresh data");
+      toast("⚠️ ESP32 → Firebase: No live updates");
+    }
+    off(tsRef, cb);
+  }, 15000);
+
+  // 3) Test relay command & revert
+  console.log("🔧 Testing relay control command to ESP32...");
+  const commandRef = ref(db, "/master/commands/relay/0");
+  const currentState = !!lastState.relays?.[0];
+  const testState = !currentState;
+
+  set(commandRef, testState)
+    .then(() => {
+      console.log("✅ Command sent to ESP32 via command path");
+      toast("✅ Website → ESP32: Command sent");
+      setTimeout(() => {
+        set(commandRef, currentState).then(() => {
+          console.log("🔄 ESP32 command restored");
+          toast("🔄 ESP32 state restored");
+        });
+      }, 3000);
+    })
+    .catch((error) => {
+      console.error("❌ Command to ESP32 failed:", error);
+      toast("❌ Website → ESP32: Command failed");
+    });
+}
+
+function debugFirebaseData() {
+  console.log("🔍 Debugging Firebase data structure...");
+
+  onValue(
+    ref(db, "/master/state"),
+    (snapshot) => {
+      const data = snapshot.val();
+      console.log("📁 /master/state:", data);
+
+      if (!data) {
+        console.log("❌ No data at /master/state - check ESP32 path");
+        toast("❌ No data found in Firebase");
+      } else {
+        const expectedFields = [
+          "relays",
+          "current",
+          "power",
+          "energy_kwh",
+          "energy_kwh_month",
+          "energy_kwh_last_month",
+          "manual_switch",
+          "timestamp_epoch_ms",
+        ];
+        expectedFields.forEach((f) =>
+          console.log(
+            data[f] !== undefined ? `✅ ${f}:` : `❌ Missing ${f}:`,
+            data[f]
+          )
+        );
+
+        if (Array.isArray(data.manual_switch)) {
+          console.log(
+            "🔄 Manual switch:",
+            data.manual_switch
+              .map((s, i) => `S${i + 1}:${s ? "ON" : "OFF"}`)
+              .join(" ")
+          );
+          toast(
+            `Manual: ${data.manual_switch
+              .map((s, i) => `S${i + 1}:${s ? "ON" : "OFF"}`)
+              .join(" ")}`
+          );
+        } else {
+          console.log("❌ No manual_switch array");
+          toast("❌ No manual switch data");
+        }
+      }
+    },
+    { onlyOnce: true }
+  );
+}
+
+function forceRefreshESP32() {
+  console.log("🔄 Force refreshing ESP32 data...");
+  onValue(
+    ref(db, "/master/state"),
+    (snapshot) => {
+      const data = snapshot.val();
+      if (!data) return toast("❌ No data received");
+
+      if (Array.isArray(data.relays)) lastState.relays = data.relays;
+      if (Array.isArray(data.manual_switch))
+        lastState.manual_switch = data.manual_switch;
+      if (Array.isArray(data.current)) lastState.current = data.current;
+      if (Array.isArray(data.power)) lastState.power = data.power;
+
+      const epoch = Number(data?.timestamp_epoch_ms);
+      if (Number.isFinite(epoch) && epoch > 1600000000000) {
+        lastState.timestamp_ms = epoch; // store for display if needed
+      }
+
+      scheduleRender();
+      toast("🔄 Data refreshed");
+    },
+    { onlyOnce: true }
+  );
+}
+
+/* ---------- Live listeners (REAL-TIME) ---------- */
+$("search")?.addEventListener("input", renderQuick);
+
+// environment (optional feed)
+onValue(
+  ref(db, "/env"),
+  (snap) => {
+    env = snap.val() || { temp_c: null, ldr_raw: null, motion: false };
+    renderEnv();
+  },
+  { onlyOnce: false }
+);
+
+/* Primary listener: /master/state (full state) */
+onValue(
+  ref(db, "/master/state"),
+  (snap) => {
+    const v = snap.val();
+    if (v && typeof v === "object") {
+      const age = computeAgeMsFromState(v);
+      updateConnectionIndicator(age < 120000, age);
+
+      if (Array.isArray(v.relays) && v.relays.length >= 4)
+        lastState.relays = v.relays;
+      if (Array.isArray(v.current) && v.current.length >= 4)
+        lastState.current = v.current;
+      if (Array.isArray(v.power) && v.power.length >= 4)
+        lastState.power = v.power;
+      if (Array.isArray(v.energy_kwh) && v.energy_kwh.length >= 4)
+        lastState.energy_kwh = v.energy_kwh;
+      if (Array.isArray(v.energy_kwh_month) && v.energy_kwh_month.length >= 4)
+        lastState.energy_kwh_month = v.energy_kwh_month;
+      if (
+        Array.isArray(v.energy_kwh_last_month) &&
+        v.energy_kwh_last_month.length >= 4
+      )
+        lastState.energy_kwh_last_month = v.energy_kwh_last_month;
+      if (Array.isArray(v.manual_switch) && v.manual_switch.length >= 4)
+        lastState.manual_switch = v.manual_switch;
+      if (Array.isArray(v.temperature) && v.temperature.length >= 4)
+        lastState.temperature = v.temperature;
+      if (typeof v.auto_light === "boolean")
+        lastState.auto_light = v.auto_light;
+
+      scheduleRender();
+    } else {
+      console.warn("⚠️ Invalid or null data from /master/state");
+      updateConnectionIndicator(false, Number.POSITIVE_INFINITY);
+    }
+  },
+  (error) => {
+    console.error("❌ Firebase listener error (/master/state):", error);
+    toast("❌ Firebase connection error");
+    updateConnectionIndicator(false, Number.POSITIVE_INFINITY);
+  }
+);
+
+/* Secondary listener: /test/manual_switches (manual-only fallback) */
+onValue(ref(db, "/test/manual_switches"), (snap) => {
+  const v = snap.val();
+  if (!v || !Array.isArray(v.manual_switch)) return;
+
+  // Merge ONLY manual switches (and use epoch for freshness UI)
+  if (v.manual_switch.length >= 4) {
+    lastState.manual_switch = v.manual_switch.map(Boolean);
+  }
+
+  const age = computeAgeMsFromState(v);
+  updateConnectionIndicator(age < 120000, age);
+
+  scheduleRender();
+});
+
+/* ---------- First paint ---------- */
+renderQuick();
+renderConsumption();
+renderEnv();
+updateMonthlyChart();
+
+/* ---------- Expose test/diag to HTML onclick ---------- */
+window.testFirebaseConnection = testFirebaseConnection;
+window.testESP32Connection = testESP32Connection;
+window.debugFirebaseData = debugFirebaseData;
+window.forceRefreshESP32 = forceRefreshESP32;
