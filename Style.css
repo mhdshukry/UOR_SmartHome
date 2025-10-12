@@ -613,6 +613,72 @@ header {
   color: #294aa8;
 }
 
+/* Priority status pills */
+.pill.permanent {
+  background: #6200ea;
+  border-color: #4a148c;
+  color: white;
+}
+.pill.manual {
+  background: #2962ff;
+  border-color: #0d47a1;
+  color: white;
+}
+.pill.web {
+  background: #00b8d4;
+  border-color: #006064;
+  color: white;
+}
+.pill.schedule {
+  background: #00c853;
+  border-color: #1b5e20;
+  color: white;
+}
+.pill.mobile {
+  background: #ff6d00;
+  border-color: #e65100;
+  color: white;
+}
+
+/* Priority info section styles */
+.priority-info {
+  margin: 16px 0;
+  padding: 16px;
+  background: #f8f9fa;
+  border-radius: 12px;
+}
+
+.control-status {
+  margin-bottom: 16px;
+  background: white;
+  padding: 12px;
+  border-radius: 8px;
+  box-shadow: 0 2px 4px rgba(0,0,0,0.05);
+}
+
+.priority-list {
+  background: white;
+  padding: 16px;
+  border-radius: 8px;
+  box-shadow: 0 2px 4px rgba(0,0,0,0.05);
+}
+
+.priority-list ol {
+  margin: 8px 0 0 0;
+  padding-left: 24px;
+}
+
+.priority-list li {
+  margin: 8px 0;
+  padding: 4px 0;
+  transition: color 0.2s ease;
+}
+
+.priority-list li.active {
+  color: #2196f3;
+  font-weight: 600;
+}
+
 .btn {
   border: none;
   background: linear-gradient(135deg, var(--primary), var(--primary-2));

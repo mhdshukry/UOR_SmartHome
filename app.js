@@ -90,6 +90,7 @@ let lastState = {
   web_override_active: [false, false, false, false],
   web_override_value: [false, false, false, false],
   power_forced_off_by_manual: [false, false, false, false],
+  active_control: [0, 0, 0, 0], // Control type: 0=none, 1=mobile, 2=schedule, 3=web, 4=manual, 5=permanent
   auto_light: false,
   timestamp_ms: 0, // we'll store epoch here too when present
 };
@@ -211,9 +212,43 @@ function renderDeviceDetails() {
   const wrap = $("deviceDetail");
   if (!wrap) return;
 
+  // Get active control type
+  const activeControl = lastState.active_control?.[ch] || 0;
+  const controlType = (() => {
+    switch(activeControl) {
+      case 1: return { name: 'Mobile Switch', class: 'mobile' };
+      case 2: return { name: 'Schedule', class: 'schedule' };
+      case 3: return { name: 'Web Override', class: 'web' };
+      case 4: return { name: 'Manual Switch', class: 'manual' };
+      case 5: return { name: 'Permanent Switch', class: 'permanent' };
+      default: return { name: 'None', class: '' };
+    }
+  })();
+
   wrap.innerHTML = `
     <div class="title">${selectedDevice.icon} ${selectedDevice.name}</div>
-    <div class="device-status-grid">
+    
+    <!-- Priority Status Info -->
+    <div class="priority-info" style="margin-top: 16px;">
+      <div class="control-status" style="margin-bottom: 16px; padding: 12px; background: #f8f9fa; border-radius: 8px;">
+        <div style="font-size: 12px; color: #666; margin-bottom: 4px;">Active Control</div>
+        <div class="pill ${controlType.class}">${controlType.name}</div>
+      </div>
+
+      <div class="priority-list" style="padding: 12px; background: #f8f9fa; border-radius: 8px;">
+        <div style="font-size: 12px; color: #666; margin-bottom: 8px;">Priority Order</div>
+        <ol style="margin: 0; padding-left: 20px; font-size: 14px;">
+          <li style="color: ${activeControl === 5 ? '#2196f3' : '#666'}">Permanent Switch (Force OFF)</li>
+          <li style="color: ${activeControl === 4 ? '#2196f3' : '#666'}">Manual Switch (Physical)</li>
+          <li style="color: ${activeControl === 3 ? '#2196f3' : '#666'}">Web Override</li>
+          <li style="color: ${activeControl === 2 ? '#2196f3' : '#666'}">Schedule</li>
+          <li style="color: ${activeControl === 1 ? '#2196f3' : '#666'}">Mobile Switch</li>
+        </ol>
+      </div>
+    </div>
+
+    <!-- Device Status Grid -->
+    <div class="device-status-grid" style="margin-top: 16px;">
       <div class="status-item">
         <span class="status-label">Web Control</span>
         <div class="pill ${webOn ? "ok" : ""}">${webOn ? "ON" : "OFF"}</div>
@@ -887,6 +922,8 @@ onValue(
         lastState.temperature = v.temperature;
       if (typeof v.auto_light === "boolean")
         lastState.auto_light = v.auto_light;
+      if (Array.isArray(v.active_control) && v.active_control.length >= 4)
+        lastState.active_control = v.active_control;
 
       scheduleRender();
       // Check for pending command acknowledgements: if relay state matches a pending command, clear it

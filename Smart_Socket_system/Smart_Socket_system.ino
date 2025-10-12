@@ -74,6 +74,19 @@ bool  autoOn[4]  = {false,false,false,false};
 // so the UI can show "Power off" under the manual switch.
 bool powerForcedOffByManual[4] = {false,false,false,false};
 
+// Permanent switch state ("A" = force off, "B" = normal operation)
+String permanentSwitch[4] = {"B","B","B","B"};
+// Mobile switch state ("A" = ON, "B" = OFF)
+String mobileSwitch[4] = {"B","B","B","B"};
+// Local state tracking for mobile switch
+bool localMobileState[4] = {false,false,false,false};
+// Energy calculation flags
+bool startInd[4] = {false,false,false,false};
+bool endInd[4] = {false,false,false,false};
+// Energy usage timing (in minutes)
+int startMinutes[4] = {0,0,0,0};
+int endMinutes[4] = {0,0,0,0};
+
 float currentA[4]     = {0,0,0,0};
 float powerW[4]       = {0,0,0,0};
 float currentVoltage  = BASE_VOLTAGE;
@@ -95,6 +108,16 @@ uint32_t matchSinceMs[4] = {0,0,0,0};
 Preferences prefs;
 String storedDay = "", storedYM = "";
 bool   timeReady = false;
+
+// Scheduling time variables
+int schedStartHour[4] = {0,0,0,0};
+int schedStartMin[4] = {0,0,0,0};
+int schedEndHour[4] = {0,0,0,0};
+int schedEndMin[4] = {0,0,0,0};
+
+// NTP Client for accurate time
+WiFiUDP ntpUDP;
+NTPClient timeClient(ntpUDP, "asia.pool.ntp.org");
 
 /* ========== FIREBASE ========== */
 FirebaseData fb_cmds, fbdo;
@@ -172,44 +195,198 @@ unsigned long long epochMillis() {
 }
 
 /* ========== ENERGY ROLLOVER / SAVE ========== */
-void rolloverIfNeeded(){ /* unchanged to save space */ }
-void saveEnergyPeriodically(){ /* unchanged to save space */ }
+void calculateStartTime(uint8_t ch) {
+  if (startInd[ch] == 1) {
+    startMinutes[ch] = timeClient.getHours() * 60 + timeClient.getMinutes();
+    startInd[ch] = 2; // Prevent recalculation
+  }
+}
+
+void calculateEndTime(uint8_t ch) {
+  if (startMinutes[ch] > 0 && endInd[ch]) {
+    int endMin = timeClient.getHours() * 60 + timeClient.getMinutes();
+    double hours = 0;
+    
+    if (endMin > startMinutes[ch]) {
+      hours = (double)(endMin - startMinutes[ch]) / 60.0;
+    } else if (endMin < startMinutes[ch]) {
+      hours = (double)(endMin + 1440 - startMinutes[ch]) / 60.0;
+    }
+
+    // Load factors for each channel
+    const float loadFactors[4] = {2.9, 3.1, 2.3, 2.3}; // Amps per channel
+    double kWh = (BASE_VOLTAGE * loadFactors[ch] * hours) / 1000.0;
+
+    String path = "/master/energy/ch" + String(ch) + "/used_kwh";
+    if (Firebase.RTDB.getDouble(&fbdo, path.c_str())) {
+      double current = fbdo.doubleData();
+      Firebase.RTDB.setDouble(&fbdo, path.c_str(), current + kWh);
+    }
+
+    // Reset timing flags
+    endInd[ch] = false;
+    startMinutes[ch] = 0;
+  }
+}
+
+void monthlyReset() {
+  static uint8_t lastResetDay = 0;
+  time_t now = time(nullptr);
+  struct tm *ptm = gmtime(&now);
+  
+  // Reset on 24th of each month at 00:25
+  if (ptm->tm_mday == 24 && ptm->tm_hour == 0 && ptm->tm_min == 25 && lastResetDay != 24) {
+    lastResetDay = 24;
+    
+    for (int ch = 0; ch < 4; ch++) {
+      String basePath = "/master/energy/ch" + String(ch);
+      
+      // Get current values
+      double currentUsage = 0, totalUsage = 0;
+      int monthCount = 0;
+      
+      if (Firebase.RTDB.getDouble(&fbdo, (basePath + "/used_kwh").c_str())) {
+        currentUsage = fbdo.doubleData();
+      }
+      if (Firebase.RTDB.getDouble(&fbdo, (basePath + "/total_kwh").c_str())) {
+        totalUsage = fbdo.doubleData();
+      }
+      if (Firebase.RTDB.getInt(&fbdo, (basePath + "/month_count").c_str())) {
+        monthCount = fbdo.intData();
+      }
+
+      // Calculate new values
+      double newTotal = currentUsage + totalUsage;
+      double newAverage = newTotal / (monthCount + 1);
+
+      // Update values
+      Firebase.RTDB.setDouble(&fbdo, (basePath + "/used_kwh").c_str(), 0);
+      Firebase.RTDB.setDouble(&fbdo, (basePath + "/total_kwh").c_str(), newTotal);
+      Firebase.RTDB.setDouble(&fbdo, (basePath + "/average_kwh").c_str(), newAverage);
+      Firebase.RTDB.setInt(&fbdo, (basePath + "/month_count").c_str(), monthCount + 1);
+    }
+  } else if (ptm->tm_mday != 24) {
+    lastResetDay = 0; // Reset flag on other days
+  }
+}
 
 /* ========== DECISION LOGIC ========== */
+// Track which control type is active for status reporting
+enum ControlType { NONE, MOBILE, SCHEDULE, WEB, MANUAL, PERMANENT };
+ControlType activeControl[4] = {NONE, NONE, NONE, NONE};
+
 bool desiredForChannel(uint8_t ch){
-  // Option C semantics with web-off delay:
-  // - powerForcedOffByManual explicitly forces OFF until cleared.
-  // - timers/autoOn request ON as before.
-  // - web ON is applied immediately.
-  // - web OFF is applied immediately unless manual is currently ON, in which
-  //   case we wait for WEB_OFF_DELAY_MS before allowing the OFF to take effect.
+  /* Priority hierarchy (highest to lowest):
+   * 1. Permanent switch (force OFF)
+   * 2. Manual switch (physical button)
+   * 3. Web override (with delay for OFF)
+   * 4. Schedule
+   * 5. Mobile switch
+   * 6. Previous state
+   */
+
+  // PRIORITY 1: Permanent switch - highest priority, can force OFF
+  if (permanentSwitch[ch] == "A") {
+    if (endInd[ch] == false) {
+      endInd[ch] = true;
+      startInd[ch] = false;
+    }
+    activeControl[ch] = PERMANENT;
+    Serial.printf("[PRIORITY] CH%d: Permanent switch forcing OFF\n", ch);
+    return false;
+  }
+
+  // System override states (not user controls)
   if (powerForcedOffByManual[ch]) return false;
   if (timerOn[ch]) return true;
   if (autoOn[ch]) return true;
 
-  // Web requested ON -> honor immediately
-  if (webOverrideActive[ch] && webOverrideValue[ch]) return true;
+  // PRIORITY 2: Manual switch (physical button)
+  if (manualLevel[ch]) {
+    if (startInd[ch] == false) {
+      startInd[ch] = true;
+    }
+    activeControl[ch] = MANUAL;
+    Serial.printf("[PRIORITY] CH%d: Manual switch control\n", ch);
+    return true;
+  }
 
-  // Web requested OFF -> delay if manual is ON
-  if (webOverrideActive[ch] && !webOverrideValue[ch]){
-    if (manualLevel[ch]){
-      uint32_t now = millis();
-      uint32_t req = webOffRequestedAt[ch] ? webOffRequestedAt[ch] : now;
-      if ((uint32_t)(now - req) < WEB_OFF_DELAY_MS) {
-        // within delay window: keep ON
-        return true;
+  // PRIORITY 3: Web override with delay for OFF
+  if (webOverrideActive[ch]) {
+    activeControl[ch] = WEB;
+    if (webOverrideValue[ch]) {
+      if (startInd[ch] == false) {
+        startInd[ch] = true;
       }
-      // delay expired: allow OFF
+      Serial.printf("[PRIORITY] CH%d: Web override ON\n", ch);
+      return true;
+    } else {
+      // Web OFF request - respect delay if manual is on
+      if (manualLevel[ch]) {
+        uint32_t now = millis();
+        uint32_t req = webOffRequestedAt[ch] ? webOffRequestedAt[ch] : now;
+        if ((uint32_t)(now - req) < WEB_OFF_DELAY_MS) {
+          Serial.printf("[PRIORITY] CH%d: Web override OFF (in delay period)\n", ch);
+          return true;  // keep ON during grace period
+        }
+      }
+      endInd[ch] = true;
+      startInd[ch] = false;
+      Serial.printf("[PRIORITY] CH%d: Web override OFF (delay expired)\n", ch);
       return false;
     }
-    // manual not on -> allow immediate OFF
+  }
+
+  // PRIORITY 4: Schedule
+  timeClient.update();
+  int currentHour = timeClient.getHours();
+  int currentMinute = timeClient.getMinutes();
+  
+  // Schedule match: turn ON at start time
+  if (currentHour == schedStartHour[ch] && currentMinute == schedStartMin[ch]) {
+    if (startInd[ch] == false) {
+      startInd[ch] = true;
+      activeControl[ch] = SCHEDULE;
+      Serial.printf("[PRIORITY] CH%d: Schedule ON time match\n", ch);
+      return true;
+    }
+  }
+  // Schedule match: turn OFF at end time
+  else if (currentHour == schedEndHour[ch] && currentMinute == schedEndMin[ch]) {
+    endInd[ch] = true;
+    startInd[ch] = false;
+    activeControl[ch] = SCHEDULE;
+    Serial.printf("[PRIORITY] CH%d: Schedule OFF time match\n", ch);
     return false;
   }
 
-  // Manual ON requests are honored
-  if (manualLevel[ch]) return true;
+  // PRIORITY 5: Mobile switch (lowest priority control)
+  if (mobileSwitch[ch] == "A") {
+    localMobileState[ch] = true;
+    if (startInd[ch] == false) {
+      startInd[ch] = true;
+    }
+    activeControl[ch] = MOBILE;
+    Serial.printf("[PRIORITY] CH%d: Mobile switch ON\n", ch);
+    return true;
+  } else if (localMobileState[ch] && mobileSwitch[ch] == "B") {
+    localMobileState[ch] = false;
+    endInd[ch] = true;
+    startInd[ch] = false;
+    activeControl[ch] = MOBILE;
+    Serial.printf("[PRIORITY] CH%d: Mobile switch OFF\n", ch);
+    return false;
+  }
 
-  // Otherwise, keep current state
+  // PRIORITY 6: Keep previous state if no control is active
+  activeControl[ch] = NONE;
+  
+  // Record end time if turning off
+  if (!manualLevel[ch] && !webOverrideActive[ch] && relayState[ch]) {
+    endInd[ch] = true;
+    startInd[ch] = false;
+  }
+
   return relayState[ch];
 }
 
@@ -217,13 +394,14 @@ bool desiredForChannel(uint8_t ch){
 void publishState(){
   FirebaseJson json;
   FirebaseJsonArray arRel, arCur, arPow, arD, arM, arPM, arMan, arWOA, arWOV;
-  FirebaseJsonArray arPFBM;
+  FirebaseJsonArray arPFBM, arActiveControl;
   static bool lastRelays[4] = {false,false,false,false};
   static bool lastWebActive[4] = {false,false,false,false};
   static bool lastWebValue[4] = {false,false,false,false};
   static bool lastPFBM[4] = {false,false,false,false};
   static float lastPowerW[4] = {0,0,0,0};
   static float lastCurrentA[4] = {0,0,0,0};
+  static ControlType lastActiveControl[4] = {NONE, NONE, NONE, NONE};
   static uint32_t lastPublishMs = 0;
   const uint32_t HEARTBEAT_MS = 30000; // force publish at least every 30s
 
@@ -240,11 +418,14 @@ void publishState(){
     arWOA.add(webOverrideActive[i]);
     arWOV.add(webOverrideValue[i]);
     arPFBM.add(powerForcedOffByManual[i]);
+    arActiveControl.add((int)activeControl[i]); // Add active control type
+    
     // detect changes (float changes use small thresholds)
     if (relayState[i] != lastRelays[i]) changed = true;
     if (webOverrideActive[i] != lastWebActive[i]) changed = true;
     if (webOverrideValue[i] != lastWebValue[i]) changed = true;
     if (powerForcedOffByManual[i] != lastPFBM[i]) changed = true;
+    if (activeControl[i] != lastActiveControl[i]) changed = true;
     if (fabs(powerW[i] - lastPowerW[i]) > 0.1) changed = true;
     if (fabs(currentA[i] - lastCurrentA[i]) > 0.01) changed = true;
   }
@@ -259,8 +440,40 @@ void publishState(){
   json.set("web_override_active", arWOA);
   json.set("web_override_value",  arWOV);
   json.set("power_forced_off_by_manual", arPFBM);
+  json.set("active_control", arActiveControl); // Add active control types to main state
   json.set("auto_light", autoLightEnabled);
   json.set("voltage", currentVoltage);
+  
+  // Additional status reporting
+  for (int ch = 0; ch < 4; ch++) {
+    String basePath = "data/status/ch" + String(ch);
+    
+    // Manual switch status
+    String manualPath = basePath + "/manual_switch";
+    Firebase.RTDB.setBool(&fbdo, manualPath.c_str(), manualLevel[ch]);
+    
+    // Current schedule times
+    String schedPath = basePath + "/schedule";
+    FirebaseJson schedJson;
+    schedJson.set("start_hour", schedStartHour[ch]);
+    schedJson.set("start_min", schedStartMin[ch]);
+    schedJson.set("end_hour", schedEndHour[ch]);
+    schedJson.set("end_min", schedEndMin[ch]);
+    Firebase.RTDB.setJSON(&fbdo, schedPath.c_str(), &schedJson);
+
+    // Active control type 
+    String controlPath = basePath + "/active_control";
+    String controlTypeStr;
+    switch (activeControl[ch]) {
+      case PERMANENT: controlTypeStr = "permanent"; break;
+      case MANUAL: controlTypeStr = "manual"; break;
+      case WEB: controlTypeStr = "web"; break;
+      case SCHEDULE: controlTypeStr = "schedule"; break;
+      case MOBILE: controlTypeStr = "mobile"; break;
+      default: controlTypeStr = "none"; break;
+    }
+    Firebase.RTDB.setString(&fbdo, controlPath.c_str(), controlTypeStr);
+  }
   uint32_t now = millis();
   json.set("timestamp_epoch_ms", (double)epochMillis());
   json.set("timestamp_ms", (long long)millis());
@@ -327,6 +540,60 @@ void onCommands(FirebaseStream data){
       if (ENABLE_AUTORELEASE) {
         matchSinceMs[ch] = (manualLevel[ch] == want) ? millis() : 0;
       }
+    }
+  }
+  else if (path.startsWith("/mobile_switch/")) {
+    int ch = path.substring(14).toInt();
+    if (ch >= 0 && ch < 4) {
+      String state = data.stringData();
+      if (state == "A" || state == "B") {
+        mobileSwitch[ch] = state;
+        Serial.printf("[CMD] Mobile switch CH%d -> %s\n", ch, state.c_str());
+      }
+    }
+  }
+  else if (path.startsWith("/perm_switch/")) {
+    int ch = path.substring(13).toInt();
+    if (ch >= 0 && ch < 4) {
+      String state = data.stringData();
+      if (state == "A" || state == "B") {
+        permanentSwitch[ch] = state;
+        if (state == "A") {
+          // Force mobile switch to OFF when permanent OFF is set
+          mobileSwitch[ch] = "B";
+        }
+        Serial.printf("[CMD] Permanent switch CH%d -> %s\n", ch, state.c_str());
+      }
+    }
+  }
+  else if (path.startsWith("/schedule/")) {
+    String subPath = path.substring(10);
+    int ch = -1;
+    
+    // Parse channel number from path
+    if (subPath.startsWith("ch")) {
+      ch = subPath.substring(2,3).toInt();
+    }
+    
+    if (ch >= 0 && ch < 4) {
+      if (subPath.endsWith("/start_hour")) {
+        schedStartHour[ch] = data.intData();
+        Serial.printf("[SCHEDULE] CH%d start hour -> %d\n", ch, schedStartHour[ch]);
+      }
+      else if (subPath.endsWith("/start_min")) {
+        schedStartMin[ch] = data.intData();
+        Serial.printf("[SCHEDULE] CH%d start min -> %d\n", ch, schedStartMin[ch]);
+      }
+      else if (subPath.endsWith("/end_hour")) {
+        schedEndHour[ch] = data.intData();
+        Serial.printf("[SCHEDULE] CH%d end hour -> %d\n", ch, schedEndHour[ch]);
+      }
+      else if (subPath.endsWith("/end_min")) {
+        schedEndMin[ch] = data.intData();
+        Serial.printf("[SCHEDULE] CH%d end min -> %d\n", ch, schedEndMin[ch]);
+      }
+    }
+  }
 
       // NOTE: we intentionally DO NOT delete the command node here. Deleting
       // the /master/commands/relay/<ch> node can generate a stream event
@@ -447,6 +714,10 @@ void setup(){
   }
   WiFi.setAutoReconnect(true);
 
+  // Initialize NTP Client for accurate time
+  timeClient.begin();
+  timeClient.setTimeOffset(5 * 3600 + 30 * 60); // Sri Lanka timezone offset (+5:30)
+  
   // Time / prefs (restore energy if you want)
   initTime();
 
