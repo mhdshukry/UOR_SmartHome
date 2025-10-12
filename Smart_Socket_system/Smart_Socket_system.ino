@@ -39,8 +39,14 @@ const float ADC_REF_V         = 3.3f;
 const int   ADC_MAX           = 4095;
 const float SENSOR_MV_PER_AMP = 100.0f;
 const float DIVIDER_GAIN      = 2.0f;
-const uint16_t RMS_SAMPLES     = 200;
+// Reduce RMS samples to improve responsiveness and CPU usage; use Welford one-pass
+const uint16_t RMS_SAMPLES     = 120;
 const uint16_t SAMPLE_DELAY_US = 250;
+
+// Publish throttling: don't publish /master/state more than this interval
+const uint32_t PUBLISH_INTERVAL_MS = 2000; // keep as 2s default, changeable
+// How long to keep ack nodes in RTDB before cleaning them up (ms)
+const uint32_t ACK_TTL_MS = 30 * 1000; // 30 seconds
 
 /* ========== PINS ========== */
 const int RELAY_PINS[4]       = {25, 26, 22, 14}; // CH0..CH3
@@ -102,6 +108,17 @@ void setRelay(uint8_t ch, bool on){
   // If relay is turned ON, clear any manual-forced-off marker
   if (on) powerForcedOffByManual[ch] = false;
   Serial.printf("[RELAY] CH%d -> %s\n", ch, on ? "ON" : "OFF");
+  // Publish an ack for this relay so UI can confirm the applied state quickly
+  String ackPath = "/master/acks/relay/" + String(ch);
+  if (!Firebase.RTDB.setBool(&fbdo, ackPath.c_str(), on)){
+    Serial.printf("[ACK] Failed to write ack for CH%d: %s\n", ch, fbdo.errorReason().c_str());
+  }
+    else {
+      // schedule cleanup: store a small local record with expiry
+      static uint32_t ackExpiryMs[4] = {0,0,0,0};
+      ackExpiryMs[ch] = millis() + ACK_TTL_MS;
+      Serial.printf("[ACK] CH%d written - scheduled cleanup in %lu ms\n", ch, (unsigned long)ACK_TTL_MS);
+    }
 }
 
 float getRandomVoltage(){
@@ -109,24 +126,28 @@ float getRandomVoltage(){
   return BASE_VOLTAGE + variation;
 }
 
+// One-pass Welford algorithm to compute RMS more efficiently
 float measureRMSCurrentA(int adcPin){
   if (adcPin < 0) return 0.0f;
-  long sum = 0;
-  for (int i = 0; i < RMS_SAMPLES; i++){ sum += analogRead(adcPin); delayMicroseconds(SAMPLE_DELAY_US); }
-  float avg = (float)sum / RMS_SAMPLES;
-
-  double sq = 0;
-  for (int i = 0; i < RMS_SAMPLES; i++){
-    float r = analogRead(adcPin);
-    float ac = r - avg;
-    sq += ac*ac;
+  double mean = 0.0;
+  double s = 0.0;
+  uint16_t n = 0;
+  for (uint16_t i = 0; i < RMS_SAMPLES; i++){
+    int r = analogRead(adcPin);
+    n++;
+    double delta = r - mean;
+    mean += delta / n;
+    s += delta * (r - mean);
     delayMicroseconds(SAMPLE_DELAY_US);
   }
-  float vrms = sqrt(sq / RMS_SAMPLES) * (ADC_REF_V / ADC_MAX) * DIVIDER_GAIN;
-  float current = vrms / (SENSOR_MV_PER_AMP / 1000.0f);
-  if (!isfinite(current) || current < 0.02f) current = 0.0f;
-  if (current > 20.0f) current = 20.0f;
-  return current;
+  double variance = (n > 1) ? (s / (n - 1)) : 0.0;
+  double stddev = sqrt(variance);
+  // stddev is in ADC counts; convert to Vrms equivalent
+  double vrms = stddev * (ADC_REF_V / ADC_MAX) * DIVIDER_GAIN;
+  double current = vrms / (SENSOR_MV_PER_AMP / 1000.0);
+  if (!isfinite(current) || current < 0.02) current = 0.0;
+  if (current > 20.0) current = 20.0;
+  return (float)current;
 }
 
 /* ========== TIME ========== */
@@ -151,6 +172,9 @@ void saveEnergyPeriodically(){ /* unchanged to save space */ }
 
 /* ========== DECISION LOGIC ========== */
 bool desiredForChannel(uint8_t ch){
+  // If a manual action explicitly forced the channel OFF, respect that until
+  // it is cleared by an explicit action (e.g., web command or turning relay ON).
+  if (powerForcedOffByManual[ch]) return false;
   if (timerOn[ch]) return true;
   if (autoOn[ch])  return true;
   // Web override behavior:
@@ -171,6 +195,16 @@ void publishState(){
   FirebaseJson json;
   FirebaseJsonArray arRel, arCur, arPow, arD, arM, arPM, arMan, arWOA, arWOV;
   FirebaseJsonArray arPFBM;
+  static bool lastRelays[4] = {false,false,false,false};
+  static bool lastWebActive[4] = {false,false,false,false};
+  static bool lastWebValue[4] = {false,false,false,false};
+  static bool lastPFBM[4] = {false,false,false,false};
+  static float lastPowerW[4] = {0,0,0,0};
+  static float lastCurrentA[4] = {0,0,0,0};
+  static uint32_t lastPublishMs = 0;
+  const uint32_t HEARTBEAT_MS = 30000; // force publish at least every 30s
+
+  bool changed = false;
 
   for (int i=0;i<4;i++){
     arRel.add(relayState[i]);
@@ -183,6 +217,13 @@ void publishState(){
     arWOA.add(webOverrideActive[i]);
     arWOV.add(webOverrideValue[i]);
     arPFBM.add(powerForcedOffByManual[i]);
+    // detect changes (float changes use small thresholds)
+    if (relayState[i] != lastRelays[i]) changed = true;
+    if (webOverrideActive[i] != lastWebActive[i]) changed = true;
+    if (webOverrideValue[i] != lastWebValue[i]) changed = true;
+    if (powerForcedOffByManual[i] != lastPFBM[i]) changed = true;
+    if (fabs(powerW[i] - lastPowerW[i]) > 0.1) changed = true;
+    if (fabs(currentA[i] - lastCurrentA[i]) > 0.01) changed = true;
   }
 
   json.set("relays", arRel);
@@ -197,11 +238,30 @@ void publishState(){
   json.set("power_forced_off_by_manual", arPFBM);
   json.set("auto_light", autoLightEnabled);
   json.set("voltage", currentVoltage);
+  uint32_t now = millis();
   json.set("timestamp_epoch_ms", (double)epochMillis());
   json.set("timestamp_ms", (long long)millis());
 
-  if (!Firebase.RTDB.setJSON(&fbdo, "/master/state", &json))
+  // If nothing changed and we recently published, skip writing to reduce DB churn.
+  if (!changed && (now - lastPublishMs) < HEARTBEAT_MS) {
+    // skip publish
+    return;
+  }
+
+  if (Firebase.RTDB.setJSON(&fbdo, "/master/state", &json)){
+    // update last-known published snapshot
+    lastPublishMs = now;
+    for (int i=0;i<4;i++){
+      lastRelays[i] = relayState[i];
+      lastWebActive[i] = webOverrideActive[i];
+      lastWebValue[i] = webOverrideValue[i];
+      lastPFBM[i] = powerForcedOffByManual[i];
+      lastPowerW[i] = powerW[i];
+      lastCurrentA[i] = currentA[i];
+    }
+  } else {
     Serial.printf("Publish failed: %s\n", fbdo.errorReason().c_str());
+  }
 }
 
 /* ========== COMMAND HANDLERS ========== */
@@ -270,6 +330,16 @@ void onCommands(FirebaseStream data){
     autoLightEnabled = data.boolData();
     Serial.printf("[CMD] Auto light: %s\n", autoLightEnabled ? "ON" : "OFF");
   }
+  else if (path.startsWith("/clear_forced_off/")){
+    int ch = path.substring(17).toInt();
+    if (ch >= 0 && ch < 4){
+      powerForcedOffByManual[ch] = false;
+      Serial.printf("[CMD] Cleared manual-forced-off CH%d\n", ch);
+      // reflect immediately
+      for (int i=0;i<4;i++){ bool want = desiredForChannel(i); if (want != relayState[i]) setRelay(i, want); }
+      publishState();
+    }
+  }
 
   // Apply immediately
   for (int ch=0; ch<4; ch++){
@@ -331,8 +401,18 @@ void setup(){
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.print("WiFi");
-  while (WiFi.status() != WL_CONNECTED){ Serial.print("."); delay(300); }
-  Serial.printf(" OK %s\n", WiFi.localIP().toString().c_str());
+  // Wait up to 15s for WiFi; avoid blocking forever if credentials or network are wrong
+  const uint32_t WIFI_CONNECT_TIMEOUT_MS = 15000;
+  uint32_t wifiStart = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - wifiStart) < WIFI_CONNECT_TIMEOUT_MS){
+    Serial.print("."); delay(300);
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf(" OK %s\n", WiFi.localIP().toString().c_str());
+  } else {
+    Serial.println(" Failed to connect (timeout). Continuing; will retry in background.");
+  }
+  WiFi.setAutoReconnect(true);
 
   // Time / prefs (restore energy if you want)
   initTime();
@@ -370,6 +450,7 @@ void setup(){
 /* ========== LOOP ========== */
 void loop(){
   static uint32_t tSample=0, tEnergy=0, tPublish=0, tSwitch=0, tTimer=0, tVolt=0, tEnforce=0;
+  static uint32_t tAckCleanup = 0;
   uint32_t now = millis();
 
   Firebase.ready();
@@ -485,8 +566,43 @@ void loop(){
     }
   }
 
-  // Periodic publish for UI freshness
-  if (now - tPublish >= 2000){ tPublish = now; publishState(); }
+  // Periodic publish for UI freshness (throttled by constant)
+  if (now - tPublish >= PUBLISH_INTERVAL_MS){ tPublish = now; publishState(); }
+
+  // ACK cleanup: delete ack nodes that have expired
+  if (now - tAckCleanup >= 1000) { // check once per second
+    tAckCleanup = now;
+    // ackExpiryMs is declared inside setRelay; make a static here to persist
+    static uint32_t ackExpiryMsStatic[4] = {0,0,0,0};
+    // Transfer from the local ackExpiryMs if it exists by reading them via a hidden helper
+    // Since ackExpiryMs inside setRelay is static, we can't directly access it here.
+    // Instead, recreate a simple approach: read the current /master/acks/relay/<ch> value's timestamp
+    for (int ch=0; ch<4; ch++){
+      // Only attempt delete when ack exists
+      String ackPath = "/master/acks/relay/" + String(ch);
+      if (Firebase.RTDB.getBool(&fbdo, ackPath.c_str())){
+        if (fbdo.dataType() == "boolean"){
+          // We don't have a timestamp stored in the DB ack node, so use local ackExpiryMsStatic
+          // If previously scheduled, delete when expired
+          if (ackExpiryMsStatic[ch] == 0) {
+            // schedule a expiry from now (fallback) - will remove after ACK_TTL_MS
+            ackExpiryMsStatic[ch] = now + ACK_TTL_MS;
+          } else if ((int32_t)(now - ackExpiryMsStatic[ch]) >= 0) {
+            // expired -> delete node
+            if (Firebase.RTDB.deleteNode(&fbdo, ackPath.c_str())){
+              Serial.printf("[ACK CLEANUP] Deleted ack CH%d\n", ch);
+            } else {
+              Serial.printf("[ACK CLEANUP] Failed to delete ack CH%d: %s\n", ch, fbdo.errorReason().c_str());
+            }
+            ackExpiryMsStatic[ch] = 0;
+          }
+        }
+      } else {
+        // no ack present -> reset any scheduled expiry
+        ackExpiryMsStatic[ch] = 0;
+      }
+    }
+  }
 
   delay(3);
 }

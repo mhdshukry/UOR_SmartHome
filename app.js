@@ -97,6 +97,8 @@ let env = { temp_c: null, ldr_raw: null, motion: false };
 
 // Track pending commands sent from the web UI awaiting confirmation from ESP32
 const pendingCommands = new Map(); // ch -> { wanted: bool, ts: epoch_ms, timeoutId }
+// Track last ACK timestamp per channel (ms since epoch). 0 == never
+const ackHealth = [0, 0, 0, 0]; // updated when ack or state confirmation observed
 
 // render scheduler to avoid double-renders when both listeners fire closely
 let renderScheduled = false;
@@ -163,6 +165,7 @@ function renderQuick() {
       <div class="metrics-row">
         <div class="metric-item">Current: ${currentA.toFixed(2)} A</div>
         <div class="metric-item">Power: ${powerW.toFixed(1)} W</div>
+        <div class="metric-item">ACK: ${ackHealth[d.id] ? `${Math.round((Date.now()-ackHealth[d.id])/1000)}s ago` : 'never'}</div>
         ${
           d.id < 3
             ? `<div class="metric-item">Temp: ${Number(temperature).toFixed(
@@ -258,6 +261,7 @@ function renderDeviceDetails() {
       <button class="btn ${webOn ? "danger" : "primary"}" id="btnToggle">${
     webOn ? "Turn OFF" : "Turn ON"
   }</button>
+      ${forcedOffByManual ? `<button class="btn ghost" id="btnClearForced" style="margin-left:8px">Clear forced-off</button>` : ""}
     </div>
 
     <div class="title" style="margin-top: 20px">Timer Control</div>
@@ -298,9 +302,28 @@ function renderDeviceDetails() {
   if (btnEl) {
     if (pendingCommands.has(ch)) {
       btnEl.disabled = true;
-      btnEl.textContent = (pendingCommands.get(ch).wanted ? "Awaiting..." : "Awaiting...");
+      btnEl.innerHTML = `<span class="spinner"></span> Awaiting...`;
     }
     btnEl.addEventListener("click", () => toggleDevice(ch));
+  }
+  // Display ack health indicator near clear button if present and attach click handler
+  const clearBtn = $("btnClearForced");
+  if (clearBtn) {
+    const el = document.createElement('span');
+    el.style.marginLeft = '8px';
+    el.style.fontSize = '12px';
+    el.style.color = '#666';
+    el.textContent = ackHealth[ch] ? `Last ACK ${Math.round((Date.now()-ackHealth[ch])/1000)}s ago` : 'No ACK yet';
+    clearBtn.parentNode?.insertBefore(el, clearBtn.nextSibling);
+
+    clearBtn.addEventListener("click", () => {
+      set(ref(db, `/master/commands/clear_forced_off/${ch}`), true)
+        .then(() => {
+          toast("Cleared forced-off (command sent)");
+          forceRefreshESP32();
+        })
+        .catch(() => toast("Failed to send clear command"));
+    });
   }
 
   $("btnSetTimer")?.addEventListener("click", () => setCustomTimer(ch));
@@ -874,11 +897,38 @@ onValue(
             if (p && p.wanted === !!r) {
               clearTimeout(p.timeoutId);
               pendingCommands.delete(idx);
-              console.log(`✅ Ack received for CH${idx}: ${p.wanted}`);
-              toast(`Confirmed: ${DEV[idx]?.name ?? "CH" + idx} ${p.wanted ? "ON" : "OFF"}`);
+                  console.log(`✅ Ack received for CH${idx}: ${p.wanted}`);
+                  toast(`Confirmed: ${DEV[idx]?.name ?? "CH" + idx} ${p.wanted ? "ON" : "OFF"}`);
+                  // update ack health
+                  ackHealth[idx] = Date.now();
             }
           }
         });
+      }
+      
+      // Also listen for explicit acks path if present (fast confirmation)
+      // We'll attach per-channel listeners once on first state receipt
+      if (!window._acksAttached) {
+        window._acksAttached = true;
+        for (let i = 0; i < 4; i++) {
+          const ackRef = ref(db, `/master/acks/relay/${i}`);
+          onValue(ackRef, (s) => {
+            const val = s.val();
+            if (val === null) return; // ignore deletes
+            if (pendingCommands.has(i)) {
+              const p = pendingCommands.get(i);
+              if (p && p.wanted === !!val) {
+                clearTimeout(p.timeoutId);
+                pendingCommands.delete(i);
+                console.log(`🔔 ACK path confirmed CH${i}: ${val}`);
+                toast(`ACK: ${DEV[i]?.name ?? "CH" + i} ${val ? "ON" : "OFF"}`);
+                // update ack health and refresh state once to pick up any other fields
+                ackHealth[i] = Date.now();
+                forceRefreshESP32();
+              }
+            }
+          });
+        }
       }
     } else {
       console.warn("⚠️ Invalid or null data from /master/state");
