@@ -24,8 +24,12 @@
 const bool RELAY_ACTIVE_LEVEL = LOW;
 
 // ---- Behavior switches
-const bool     ENABLE_AUTORELEASE       = true;     // set false to never auto-release
-const uint32_t OVERRIDE_AUTORELEASE_MS  = 2000;     // how long manual == web before release
+// When ENABLE_AUTORELEASE is true, the firmware will automatically clear a web
+// override if the manual switch matches the web command for
+// OVERRIDE_AUTORELEASE_MS milliseconds. For strict web-control behavior (web
+// commands always override manual switches), disable auto-release below.
+const bool     ENABLE_AUTORELEASE       = false;    // set false so web commands always override manual
+const uint32_t OVERRIDE_AUTORELEASE_MS  = 2000;     // (unused when auto-release disabled)
 const uint32_t DECISION_ENFORCE_MS      = 100;      // enforce desired -> relay this often
 
 /* ========== ELECTRICAL / SENSING (unchanged) ========== */
@@ -188,7 +192,17 @@ void clearRelayCommand(uint8_t ch){
 
 void onCommands(FirebaseStream data){
   String path = data.dataPath();
-  Serial.printf("[CMD] %s\n", path.c_str());
+  // Log raw incoming stream event for debugging
+  Serial.printf("[CMD] %s (raw)\n", path.c_str());
+  Serial.printf("  -> payload type: '%s'\n", data.dataType().c_str());
+  Serial.printf("  -> payload: '%s'\n", data.stringData().c_str());
+
+  // Defensive: ignore null/delete events (dataType may be "null" on deletes)
+  String dt = data.dataType();
+  if (dt == "null" || dt.length() == 0){
+    Serial.println("  -> Ignoring null/delete event for command path");
+    return;
+  }
 
   if (path.startsWith("/relay/")){
     int ch = path.substring(7).toInt();
@@ -202,7 +216,12 @@ void onCommands(FirebaseStream data){
         matchSinceMs[ch] = (manualLevel[ch] == want) ? millis() : 0;
       }
 
-      clearRelayCommand(ch);  // ✅ consume command so it won't re-trigger
+      // NOTE: we intentionally DO NOT delete the command node here. Deleting
+      // the `/master/commands/relay/<ch>` node can generate a stream event
+      // (a removal) which some Firebase stream consumers may interpret as a
+      // false/empty value, resulting in unintended flip-flops. Keeping the
+      // command in the DB (or relying on a separate ACK path) avoids this
+      // race. The command is applied idempotently in RAM (webOverride* arrays).
       Serial.printf("[CMD] Relay CH%d -> %s (override active)\n", ch, want?"ON":"OFF");
     }
   }
