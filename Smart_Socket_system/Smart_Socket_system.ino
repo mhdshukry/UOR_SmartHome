@@ -44,9 +44,12 @@ const uint16_t RMS_SAMPLES     = 120;
 const uint16_t SAMPLE_DELAY_US = 250;
 
 // Publish throttling: don't publish /master/state more than this interval
-const uint32_t PUBLISH_INTERVAL_MS = 2000; // keep as 2s default, changeable
+// Reduced per user request to 1s (can be set up to 2s)
+const uint32_t PUBLISH_INTERVAL_MS = 1000; // 1s
 // How long to keep ack nodes in RTDB before cleaning them up (ms)
 const uint32_t ACK_TTL_MS = 30 * 1000; // 30 seconds
+// When web requests OFF but manual is ON, wait this long before forcing OFF
+const uint32_t WEB_OFF_DELAY_MS = 2000; // 2 seconds (configurable)
 
 /* ========== PINS ========== */
 const int RELAY_PINS[4]       = {25, 26, 22, 14}; // CH0..CH3
@@ -80,6 +83,8 @@ double energyMonth[4]   = {0,0,0,0};
 double energyPrevMon[4] = {0,0,0,0};
 
 bool autoLightEnabled = false;
+// track when a web-off was requested while manual was on
+uint32_t webOffRequestedAt[4] = {0,0,0,0};
 
 /* ========== DEBOUNCE / AUTORELEASE ========== */
 uint32_t lastSwitchChangeMs[4] = {0,0,0,0};
@@ -172,22 +177,40 @@ void saveEnergyPeriodically(){ /* unchanged to save space */ }
 
 /* ========== DECISION LOGIC ========== */
 bool desiredForChannel(uint8_t ch){
-  // If a manual action explicitly forced the channel OFF, respect that until
-  // it is cleared by an explicit action (e.g., web command or turning relay ON).
+  // Option C semantics with web-off delay:
+  // - powerForcedOffByManual explicitly forces OFF until cleared.
+  // - timers/autoOn request ON as before.
+  // - web ON is applied immediately.
+  // - web OFF is applied immediately unless manual is currently ON, in which
+  //   case we wait for WEB_OFF_DELAY_MS before allowing the OFF to take effect.
   if (powerForcedOffByManual[ch]) return false;
   if (timerOn[ch]) return true;
-  if (autoOn[ch])  return true;
-  // Web override behavior:
-  // - If web actively requests ON, honor it (force ON).
-  // - If web actively requests OFF, allow the physical manual switch to turn
-  //   the relay ON (manual can override web-off). This matches expected
-  //   behaviour where a manual toggle should be able to enable the load.
-  if (webOverrideActive[ch]){
-    if (webOverrideValue[ch]) return true; // web requested ON -> force ON
-    // web requested OFF -> return manual level (manual can turn it on)
-    return manualLevel[ch];
+  if (autoOn[ch]) return true;
+
+  // Web requested ON -> honor immediately
+  if (webOverrideActive[ch] && webOverrideValue[ch]) return true;
+
+  // Web requested OFF -> delay if manual is ON
+  if (webOverrideActive[ch] && !webOverrideValue[ch]){
+    if (manualLevel[ch]){
+      uint32_t now = millis();
+      uint32_t req = webOffRequestedAt[ch] ? webOffRequestedAt[ch] : now;
+      if ((uint32_t)(now - req) < WEB_OFF_DELAY_MS) {
+        // within delay window: keep ON
+        return true;
+      }
+      // delay expired: allow OFF
+      return false;
+    }
+    // manual not on -> allow immediate OFF
+    return false;
   }
-  return manualLevel[ch];
+
+  // Manual ON requests are honored
+  if (manualLevel[ch]) return true;
+
+  // Otherwise, keep current state
+  return relayState[ch];
 }
 
 /* ========== PUBLISH STATE ========== */
@@ -287,8 +310,18 @@ void onCommands(FirebaseStream data){
     int ch = path.substring(7).toInt();
     if (ch >= 0 && ch < 4){
       bool want = data.boolData();
+      // Accept both ON and OFF commands; OFF may be delayed if manual is ON
       webOverrideActive[ch] = true;
-      webOverrideValue[ch]  = want;
+      webOverrideValue[ch] = want;
+      if (want) {
+        // Web requested ON: clear any pending off timing
+        webOffRequestedAt[ch] = 0;
+        Serial.printf("[CMD] Relay CH%d -> ON (web override active)\\n", ch);
+      } else {
+        // Web requested OFF: record request time so desiredForChannel can delay
+        webOffRequestedAt[ch] = millis();
+        Serial.printf("[CMD] Relay CH%d -> OFF requested (will delay if manual ON)\\n", ch);
+      }
 
       // If manual equals web now, start the auto-release match clock
       if (ENABLE_AUTORELEASE) {
@@ -301,7 +334,7 @@ void onCommands(FirebaseStream data){
       // false/empty value, resulting in unintended flip-flops. Keeping the
       // command in the DB (or relying on a separate ACK path) avoids this
       // race. The command is applied idempotently in RAM (webOverride* arrays).
-      Serial.printf("[CMD] Relay CH%d -> %s (override active)\n", ch, want?"ON":"OFF");
+      // note: logs above already printed
     }
   }
   else if (path.startsWith("/timer/")){
@@ -471,16 +504,8 @@ void loop(){
         manualChanged = true;
       }
 
-      // If manual was turned ON while web override is active and web wanted ON,
-      // we interpret this as the user forcing the device OFF: clear web
-      // override, turn the relay OFF, and mark powerForcedOffByManual.
-      if (manualLevel[ch] && webOverrideActive[ch] && webOverrideValue[ch]){
-        Serial.printf("[MANUAL OVERRIDE] CH%d manual ON while web ON - forcing OFF and clearing web override\n", ch);
-        webOverrideActive[ch] = false;
-        webOverrideValue[ch] = false;
-        powerForcedOffByManual[ch] = true;
-        setRelay(ch, false);
-      }
+      // Under ON-only semantics, manual ON is a request to turn ON.
+      // We do NOT clear web overrides or force the relay OFF from a manual ON.
 
       // Auto-release only if enabled
       if (ENABLE_AUTORELEASE && webOverrideActive[ch]){
