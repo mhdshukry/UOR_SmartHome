@@ -296,7 +296,7 @@ void onCommands(FirebaseStream data){
       }
 
       // NOTE: we intentionally DO NOT delete the command node here. Deleting
-      // the `/master/commands/relay/<ch>` node can generate a stream event
+      // the /master/commands/relay/<ch> node can generate a stream event
       // (a removal) which some Firebase stream consumers may interpret as a
       // false/empty value, resulting in unintended flip-flops. Keeping the
       // command in the DB (or relying on a separate ACK path) avoids this
