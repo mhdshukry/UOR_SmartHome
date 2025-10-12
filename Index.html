@@ -1,142 +1,244 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
-
-<head>
+  <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>Smart Home Dashboard</title>
 
     <!-- Fonts & Chart.js -->
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 
     <!-- App styles -->
-    <link rel="stylesheet" href="style.css">
-</head>
+    <link rel="stylesheet" href="Style.css" />
+  </head>
 
-<body>
+  <body>
     <div class="container">
-        <header>
-            <div class="brand">UOR Home</div>
-            <nav class="rooms" aria-label="Rooms">
-                <button class="active">Kitchen</button>
-            </nav>
-            <div class="search">
-                <input id="search" placeholder="Search devices" />
-                <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none"
-                    stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <circle cx="11" cy="11" r="8" />
-                    <path d="m21 21-4.3-4.3" />
-                </svg>
-            </div>
-        </header>
-
-        <!-- Top metrics -->
-        <section class="grid cols-2" aria-label="Usage metrics">
-            <div class="card metric pad" id="energyCard">
-                <div class="meta"><span>Energy Usage</span><span>Target 700 kWh</span></div>
-                <div class="row"><span>Today</span><span id="energyToday">30.7 kWh</span></div>
-                <div class="row"><span>This month</span><span id="energyMonth">235.37 kWh</span></div>
-            </div>
-            <div class="card metric pad" id="waterCard">
-                <div class="meta"><span>Water Usage</span><span>Target 7000 GAL</span></div>
-                <div class="row"><span>Today</span><span id="waterToday">300 GAL</span></div>
-                <div class="row"><span>This month</span><span id="waterMonth">4000 GAL</span></div>
-            </div>
-        </section>
-
-        <!-- Quick actions -->
-        <section class="card pad" style="margin-top:14px">
-            <div class="quick-actions" id="quickActions"></div>
-        </section>
-
-        <!-- Third row: controls | consumption | timers -->
-        <section class="device-area" style="margin-top:14px">
-            <!-- Column 1: device control + timer SETUP (no countdown here) -->
-            <div class="card pad" id="deviceDetail">
-                <div class="empty">Select A/C or Light to control</div>
-            </div>
-            <!-- Column 2: device consumption -->
-            <div class="card pad" id="deviceConsumption">
-                <div class="empty">Device consumption will appear here</div>
-            </div>
-            <!-- Column 3: timers list (only place where timers run/visible) -->
-            <div class="card pad" id="deviceTimers">
-                <div class="title">Active Timers</div>
-                <div class="timers-scroll" id="timersScroll">
-                    <div class="empty">No active timers</div>
-                </div>
-            </div>
-        </section>
-
-        <!-- Bottom: comparison chart -->
-        <section class="card pad consumption" style="margin-top:14px">
-            <div class="head">
-                <div>
-                    <div style="font-weight:800">Consumption</div>
-                    <div style="font-size:12px;color:#7b88b6">Compare last month vs this month (kWh)</div>
-                </div>
-                <div class="tabs" role="tablist">
-                    <button class="active" data-metric="electric" role="tab">Electric</button>
-                    <button data-metric="water" role="tab">Water</button>
-                    <button data-metric="all" role="tab">All</button>
-                </div>
-            </div>
-            <canvas id="consumptionChart" height="80"></canvas>
-        </section>
-    </div>
-
-    <!-- Add New Item Modal -->
-    <div class="modal" id="modalAdd">
-        <div class="box">
-            <div class="title">Add New Item</div>
-            <div class="form">
-                <div class="row-g">
-                    <div>
-                        <label>Name</label>
-                        <input class="input" id="addName" placeholder="e.g., Fan" />
-                    </div>
-                    <div>
-                        <label>Type</label>
-                        <select class="select" id="addType">
-                            <option value="light">Light</option>
-                            <option value="ac">A/C</option>
-                            <option value="other">Other</option>
-                        </select>
-                    </div>
-                </div>
-                <div class="row-g">
-                    <div>
-                        <label>Power (Watts)</label>
-                        <input class="input" id="addPower" type="number" min="0" placeholder="e.g., 60" />
-                    </div>
-                    <div>
-                        <label>Icon</label>
-                        <select class="select" id="addIcon">
-                            <option value="sun">Light</option>
-                            <option value="wind">A/C</option>
-                            <option value="music">Music</option>
-                            <option value="wifi">Plug</option>
-                            <option value="droplets">Pump</option>
-                        </select>
-                    </div>
-                </div>
-                <div class="actions">
-                    <button class="btn ghost" id="addCancel">Cancel</button>
-                    <button class="btn" id="addSave">Save</button>
-                </div>
-                <div class="muted">Tip: timers will show on the right; this form just adds the device with its wattage
-                    so we can track kWh.</div>
-            </div>
+      <header>
+        <div class="brand">UOR Home</div>
+        <div id="connectionStatus" style="font-size: 12px; color: #666">
+          🔴 ESP32 Disconnected
         </div>
+        <nav class="rooms" aria-label="Rooms">
+          <button class="active">Kitchen</button>
+        </nav>
+        <div class="search">
+          <input id="search" placeholder="Search devices" />
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <circle cx="11" cy="11" r="8" />
+            <path d="m21 21-4.3-4.3" />
+          </svg>
+        </div>
+      </header>
+
+      <!-- Connection Test Panel -->
+      <section class="card pad" style="margin-top: 14px; background: #f8f9fa">
+        <div
+          style="
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 10px;
+          "
+        >
+          <h3 style="margin: 0; color: #333">Connection Tests</h3>
+          <div style="font-size: 12px; color: #666">Diagnostic Tools</div>
+        </div>
+        <div
+          style="
+            display: grid;
+            grid-template-columns: 1fr 1fr 1fr 1fr;
+            gap: 6px;
+          "
+        >
+          <button
+            onclick="testFirebaseConnection()"
+            style="
+              padding: 6px 8px;
+              background: #4caf50;
+              color: white;
+              border: none;
+              border-radius: 4px;
+              cursor: pointer;
+              font-size: 12px;
+            "
+            title="Test Firebase ↔ Website connection"
+          >
+            🔥 Firebase
+          </button>
+          <button
+            onclick="testESP32Connection()"
+            style="
+              padding: 6px 8px;
+              background: #2196f3;
+              color: white;
+              border: none;
+              border-radius: 4px;
+              cursor: pointer;
+              font-size: 12px;
+            "
+            title="Test ESP32 ↔ Firebase connection"
+          >
+            🔌 ESP32
+          </button>
+          <button
+            onclick="debugFirebaseData()"
+            style="
+              padding: 6px 8px;
+              background: #ff9800;
+              color: white;
+              border: none;
+              border-radius: 4px;
+              cursor: pointer;
+              font-size: 12px;
+            "
+            title="Debug Firebase data structure"
+          >
+            🔍 Debug
+          </button>
+          <button
+            onclick="forceRefreshESP32()"
+            style="
+              padding: 6px 8px;
+              background: #9c27b0;
+              color: white;
+              border: none;
+              border-radius: 4px;
+              cursor: pointer;
+              font-size: 12px;
+            "
+            title="Force refresh ESP32 data"
+          >
+            🔄 Refresh
+          </button>
+        </div>
+      </section>
+
+      <!-- Top metrics -->
+      <section class="grid cols-2" aria-label="Usage metrics">
+        <div class="card metric pad" id="energyCard">
+          <div class="meta">
+            <span>Energy Usage</span><span>Target 700 kWh</span>
+          </div>
+          <div class="row">
+            <span>Today</span><span id="energyToday">0.000 kWh</span>
+          </div>
+          <div class="row">
+            <span>Now</span><span id="energyNow">0.000 kWh</span>
+          </div>
+        </div>
+        <div class="card metric pad" id="monthlyCard">
+          <div class="meta">
+            <span>Monthly Comparison</span><span>This vs Last</span>
+          </div>
+          <div class="row">
+            <span>This Month</span><span id="thisMonth">0.000 kWh</span>
+          </div>
+          <div class="row">
+            <span>Last Month</span><span id="lastMonth">0.000 kWh</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Quick actions -->
+      <section class="card pad" style="margin-top: 14px">
+        <div class="quick-actions" id="quickActions"></div>
+      </section>
+
+      <!-- Third row: controls | consumption | timers -->
+      <section class="device-area" style="margin-top: 14px">
+        <!-- Column 1: device control panel -->
+        <div class="card pad" id="deviceDetail">
+          <div class="title">Select a Device</div>
+          <div class="empty-state">
+            <div style="font-size: 48px; opacity: 0.3">📱</div>
+            <p>Click on a device above to view controls and details</p>
+          </div>
+        </div>
+
+        <!-- Column 2: device consumption -->
+        <div class="card pad" id="deviceConsumption">
+          <div class="title">Device Consumption</div>
+          <div class="cons-tiles" id="consTiles"></div>
+        </div>
+
+        <!-- Column 3: Environment & Active Timers -->
+        <div class="card pad" id="deviceTimers">
+          <div class="title">Environment</div>
+          <div class="env-grid">
+            <div class="env-item">
+              <span>Temperature</span>
+              <div class="pill" id="envTemp">—</div>
+            </div>
+            <div class="env-item">
+              <span>Light (LDR)</span>
+              <div class="pill" id="envLdr">—</div>
+            </div>
+            <div class="env-item">
+              <span>Motion</span>
+              <div class="pill" id="envMotion">—</div>
+            </div>
+          </div>
+
+          <div class="title" style="margin-top: 16px">Active Timers</div>
+          <div class="timers-scroll" id="timersScroll">
+            <div class="empty">No active timers</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Bottom: live total power (last 60s) -->
+      <section class="card pad consumption" style="margin-top: 14px">
+        <div class="head">
+          <div>
+            <div style="font-weight: 800">Monthly Consumption</div>
+            <div style="font-size: 12px; color: #7b88b6">
+              Last month vs This month comparison
+            </div>
+          </div>
+          <div class="tabs" role="tablist">
+            <button class="active" role="tab">Electric</button>
+          </div>
+        </div>
+        <canvas id="consumptionChart" height="120"></canvas>
+      </section>
     </div>
 
+    <!-- Toast -->
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-    <!-- App script -->
-    <script src="app.js" defer></script>
-</body>
+    <!-- 🔐 Your Firebase config (with databaseURL) -->
+    <script type="module">
+      window.__APP_CONFIG__ = {
+        apiKey: "AIzaSyD41o4Q0SShDTve5d9OXWnhPhIHo1w8iE4",
+        authDomain: "smart-socket-system-e2aa2.firebaseapp.com",
+        databaseURL:
+          "https://smart-socket-system-e2aa2-default-rtdb.asia-southeast1.firebasedatabase.app",
+        projectId: "smart-socket-system-e2aa2",
+        storageBucket: "smart-socket-system-e2aa2.firebasestorage.app",
+        messagingSenderId: "189563201399",
+        appId: "1:189563201399:web:b1ef2a11ae1ceea1c66372",
+        measurementId: "G-C1X2V1GNTN",
+      };
+    </script>
 
+    <!-- App (module) -->
+    <script type="module" src="app.js"></script>
+  </body>
 </html>
